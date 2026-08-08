@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+.vite/
+.cache/
+.playwright-cli/
+output/playwright/
+.env
+.env.local
+*.log
+apps/server/data/
+data/
+.DS_Store
+Thumbs.db

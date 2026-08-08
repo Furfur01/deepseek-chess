@@ -1,0 +1,26 @@
+{
+  "generated": "2026-08-08T08:42:00.000Z",
+  "sections": [
+    {
+      "id": "mockups",
+      "label": "Mockups",
+      "groups": [
+        {
+          "slug": "ds-companion",
+          "label": "DS 娘情感象棋",
+          "files": [
+            {
+              "label": "三主题交互原型",
+              "path": "mockups/ds-companion/index.html"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "design-systems",
+      "label": "Design Systems",
+      "groups": []
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "name": "ds-companion-xiangqi",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DS 娘情感象棋陪伴软件，本地优先的桌面 Web/PWA。",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c blue,magenta \"npm:dev:server\" \"npm:dev:web\"",
+    "dev:server": "npm --workspace @ds-companion/server run dev",
+    "dev:web": "npm --workspace @ds-companion/web run dev",
+    "build": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "prestart": "npm run build",
+    "start": "npm --workspace @ds-companion/server run start"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "typescript": "^5.9.2",
+    "vitest": "^3.2.4"
+  }
+}

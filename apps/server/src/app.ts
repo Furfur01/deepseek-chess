@@ -1,0 +1,516 @@
+import fastifyStatic from "@fastify/static";
+import websocket from "@fastify/websocket";
+import Fastify, {
+  type FastifyInstance,
+  type FastifyReply,
+  type FastifyRequest,
+} from "fastify";
+
+import { CompanionDatabase } from "./database.ts";
+import { MemoryProviderCredentialStore } from "./credentials.ts";
+import { GameEventBus } from "./event-bus.ts";
+import {
+  DEFAULT_PROVIDER_CONFIG,
+  type CompanionProviderPort,
+  type GameCorePort,
+  type MemoryRecord,
+  type PositionEvaluatorPort,
+  type ProviderCredentialStorePort,
+  type ProviderModelCatalogPort,
+} from "./types.ts";
+import {
+  OpenAICompatibleCompanion,
+  OpenAICompatibleModelCatalog,
+} from "./provider.ts";
+import { CompanionService, ServiceError } from "./service.ts";
+
+const MEMORY_KINDS = new Set<MemoryRecord["kind"]>([
+  "preference",
+  "nickname",
+  "shared-joke",
+  "promise",
+  "game-event",
+  "note",
+]);
+
+function objectBody(request: FastifyRequest): Record<string, unknown> {
+  if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
+    throw new ServiceError(400, "INVALID_BODY", "Request body must be a JSON object");
+  }
+  return request.body as Record<string, unknown>;
+}
+
+function idParam(request: FastifyRequest): string {
+  const value = (request.params as { id?: unknown }).id;
+  if (typeof value !== "string" || !value) {
+    throw new ServiceError(400, "INVALID_ID", "A resource id is required");
+  }
+  return value;
+}
+
+function gameIdParam(request: FastifyRequest): string {
+  const value = (request.params as { gameId?: unknown }).gameId;
+  if (typeof value !== "string" || !value) {
+    throw new ServiceError(400, "INVALID_GAME_ID", "A game id is required");
+  }
+  return value;
+}
+
+function optionalExpectedVersion(body: Record<string, unknown>): number | undefined {
+  if (body.expectedBoardVersion === undefined) return undefined;
+  if (!Number.isInteger(body.expectedBoardVersion)) {
+    throw new ServiceError(
+      400,
+      "INVALID_BOARD_VERSION",
+      "expectedBoardVersion must be an integer",
+    );
+  }
+  return body.expectedBoardVersion as number;
+}
+
+function sendCreated(reply: FastifyReply, value: unknown): unknown {
+  return reply.code(201).send(value);
+}
+
+export interface AppDependencies {
+  database: CompanionDatabase;
+  core: GameCorePort;
+  provider?: CompanionProviderPort;
+  evaluator?: PositionEvaluatorPort;
+  credentialStore?: ProviderCredentialStorePort;
+  modelCatalog?: ProviderModelCatalogPort;
+  events?: GameEventBus;
+  logger?: boolean;
+  considerateMode?: boolean;
+  staticRoot?: string;
+}
+
+export interface CompanionApp {
+  app: FastifyInstance;
+  service: CompanionService;
+  events: GameEventBus;
+}
+
+export async function createApp(
+  dependencies: AppDependencies,
+): Promise<CompanionApp> {
+  const app = Fastify({ logger: dependencies.logger ?? false });
+  const events = dependencies.events ?? new GameEventBus();
+  const configuredBaseUrl = dependencies.database.getProviderConfig().baseUrl;
+  const credentialStore =
+    dependencies.credentialStore ??
+    new MemoryProviderCredentialStore({
+      externalApiKey: process.env.OPENAI_API_KEY,
+      externalBaseUrl:
+        process.env.DS_COMPANION_API_KEY_BASE_URL ??
+        DEFAULT_PROVIDER_CONFIG.baseUrl,
+      fallbackBaseUrl: configuredBaseUrl,
+    });
+  const provider =
+    dependencies.provider ??
+    new OpenAICompatibleCompanion({
+      getApiKey: (baseUrl) => credentialStore.getApiKey(baseUrl),
+    });
+  const modelCatalog =
+    dependencies.modelCatalog ?? new OpenAICompatibleModelCatalog();
+  const service = new CompanionService({
+    database: dependencies.database,
+    core: dependencies.core,
+    provider,
+    evaluator: dependencies.evaluator,
+    credentialStore,
+    modelCatalog,
+    events,
+    considerateMode: dependencies.considerateMode,
+  });
+
+  await app.register(websocket);
+
+  app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof ServiceError) {
+      return reply.code(error.statusCode).send({
+        error: { code: error.code, message: error.message },
+      });
+    }
+    app.log.error(error);
+    return reply.code(500).send({
+      error: {
+        code: "INTERNAL_ERROR",
+        message: "The local companion service could not complete the request",
+      },
+    });
+  });
+
+  app.get("/health", async () => ({
+    ok: true,
+    service: "ds-companion",
+    apiKeyConfigured: service.providerCredentialStatus().configured,
+    apiKeyUsableForCurrentBaseUrl:
+      service.providerCredentialStatus().usableForCurrentBaseUrl,
+  }));
+
+  app.get("/ws", { websocket: true }, (socket, request) => {
+    let selectedGameId = (request.query as { gameId?: string }).gameId;
+    const send = (value: unknown): void => {
+      if (socket.readyState === 1) socket.send(JSON.stringify(value));
+    };
+    let unsubscribe = events.subscribe(send, selectedGameId);
+    const game = selectedGameId
+      ? dependencies.database.getGame(selectedGameId)
+      : dependencies.database.getLatestGame();
+    send({
+      sequence: events.currentSequence(),
+      boardVersion: game?.boardVersion ?? 0,
+      gameId: selectedGameId ?? game?.id ?? null,
+      type: "connection.ready",
+      timestamp: new Date().toISOString(),
+      payload: {
+        subscribedGameId: selectedGameId ?? null,
+        game: game ?? null,
+      },
+    });
+
+    socket.on("message", (raw: { toString(): string }) => {
+      try {
+        const message = JSON.parse(raw.toString()) as {
+          type?: string;
+          gameId?: string;
+        };
+        if (message.type === "ping") {
+          send({
+            type: "pong",
+            sequence: events.currentSequence(),
+            timestamp: new Date().toISOString(),
+          });
+        } else if (message.type === "subscribe") {
+          unsubscribe();
+          selectedGameId =
+            typeof message.gameId === "string" && message.gameId
+              ? message.gameId
+              : undefined;
+          unsubscribe = events.subscribe(send, selectedGameId);
+          const selected = selectedGameId
+            ? dependencies.database.getGame(selectedGameId)
+            : dependencies.database.getLatestGame();
+          send({
+            sequence: events.currentSequence(),
+            boardVersion: selected?.boardVersion ?? 0,
+            gameId: selected?.id ?? null,
+            type: "connection.ready",
+            timestamp: new Date().toISOString(),
+            payload: {
+              subscribedGameId: selectedGameId ?? null,
+              game: selected ?? null,
+            },
+          });
+        }
+      } catch {
+        send({
+          sequence: events.currentSequence(),
+          boardVersion: 0,
+          gameId: selectedGameId ?? null,
+          type: "error",
+          timestamp: new Date().toISOString(),
+          payload: { code: "INVALID_WEBSOCKET_MESSAGE" },
+        });
+      }
+    });
+    socket.on("close", () => unsubscribe());
+  });
+
+  app.post("/api/games", async (request, reply) => {
+    const body =
+      request.body && typeof request.body === "object"
+        ? (request.body as Record<string, unknown>)
+        : {};
+    const userColor =
+      body.userColor === undefined
+        ? undefined
+        : body.userColor === "red" || body.userColor === "black"
+          ? body.userColor
+          : (() => {
+              throw new ServiceError(
+                400,
+                "INVALID_USER_COLOR",
+                "userColor must be red or black",
+              );
+            })();
+    const initialFen =
+      body.initialFen === undefined
+        ? undefined
+        : typeof body.initialFen === "string"
+          ? body.initialFen
+          : (() => {
+              throw new ServiceError(
+                400,
+                "INVALID_INITIAL_FEN",
+                "initialFen must be a string",
+              );
+            })();
+    return sendCreated(reply, await service.createGame({ userColor, initialFen }));
+  });
+
+  app.get("/api/games/latest", async () => {
+    const value = service.latestGame();
+    if (!value) throw new ServiceError(404, "GAME_NOT_FOUND", "No saved game exists");
+    return value;
+  });
+
+  app.get("/api/games/:gameId", async (request) =>
+    service.resumeGame(gameIdParam(request)),
+  );
+
+  app.get("/api/games/:gameId/history", async (request) => {
+    const query = request.query as { includeUndone?: string };
+    return service.history(
+      gameIdParam(request),
+      query.includeUndone === "true",
+    );
+  });
+
+  app.post("/api/games/:gameId/moves", async (request, reply) => {
+    const body = objectBody(request);
+    if (typeof body.move !== "string") {
+      throw new ServiceError(400, "INVALID_ICCS_MOVE", "move must be an ICCS string");
+    }
+    if (!Number.isInteger(body.expectedBoardVersion)) {
+      throw new ServiceError(
+        400,
+        "INVALID_BOARD_VERSION",
+        "expectedBoardVersion is required",
+      );
+    }
+    const result = await service.submitMove({
+      gameId: gameIdParam(request),
+      move: body.move,
+      expectedBoardVersion: body.expectedBoardVersion as number,
+    });
+    return reply.code(202).send(result);
+  });
+
+  app.post("/api/games/:gameId/chat", async (request) => {
+    const body = objectBody(request);
+    if (typeof body.message !== "string") {
+      throw new ServiceError(400, "INVALID_CHAT_MESSAGE", "message must be a string");
+    }
+    return service.chat({
+      gameId: gameIdParam(request),
+      message: body.message,
+    });
+  });
+
+  app.post("/api/games/:gameId/undo", async (request) => {
+    const body =
+      request.body && typeof request.body === "object"
+        ? (request.body as Record<string, unknown>)
+        : {};
+    return service.undo({
+      gameId: gameIdParam(request),
+      expectedBoardVersion: optionalExpectedVersion(body),
+    });
+  });
+
+  app.post("/api/games/:gameId/resign", async (request) => {
+    const body =
+      request.body && typeof request.body === "object"
+        ? (request.body as Record<string, unknown>)
+        : {};
+    return service.resign({
+      gameId: gameIdParam(request),
+      expectedBoardVersion: optionalExpectedVersion(body),
+    });
+  });
+
+  app.post("/api/games/:gameId/restart", async (request) => {
+    const body =
+      request.body && typeof request.body === "object"
+        ? (request.body as Record<string, unknown>)
+        : {};
+    return service.restart({
+      gameId: gameIdParam(request),
+      expectedBoardVersion: optionalExpectedVersion(body),
+    });
+  });
+
+  app.get("/api/memories", async (request) => {
+    const query = request.query as { kind?: string; limit?: string };
+    const kind =
+      query.kind && MEMORY_KINDS.has(query.kind as MemoryRecord["kind"])
+        ? (query.kind as MemoryRecord["kind"])
+        : undefined;
+    if (query.kind && !kind) {
+      throw new ServiceError(400, "INVALID_MEMORY_KIND", "Unknown memory kind");
+    }
+    const limit =
+      query.limit === undefined ? undefined : Number.parseInt(query.limit, 10);
+    if (limit !== undefined && !Number.isFinite(limit)) {
+      throw new ServiceError(400, "INVALID_LIMIT", "limit must be a number");
+    }
+    return { memories: service.listMemories({ kind, limit }) };
+  });
+
+  app.get("/api/memories/:id", async (request) =>
+    service.getMemory(idParam(request)),
+  );
+
+  app.post("/api/memories", async (request, reply) => {
+    const body = objectBody(request);
+    if (
+      typeof body.kind !== "string" ||
+      !MEMORY_KINDS.has(body.kind as MemoryRecord["kind"])
+    ) {
+      throw new ServiceError(400, "INVALID_MEMORY_KIND", "Unknown memory kind");
+    }
+    if (
+      typeof body.content !== "string" ||
+      !body.content.trim() ||
+      body.content.length > 1000
+    ) {
+      throw new ServiceError(
+        400,
+        "INVALID_MEMORY_CONTENT",
+        "content must contain 1 to 1000 characters",
+      );
+    }
+    if (
+      body.importance !== undefined &&
+      (typeof body.importance !== "number" ||
+        body.importance < 0 ||
+        body.importance > 1)
+    ) {
+      throw new ServiceError(
+        400,
+        "INVALID_MEMORY_IMPORTANCE",
+        "importance must be between 0 and 1",
+      );
+    }
+    return sendCreated(
+      reply,
+      service.createMemory({
+        kind: body.kind as MemoryRecord["kind"],
+        content: body.content.trim(),
+        sourceGameId:
+          typeof body.sourceGameId === "string" ? body.sourceGameId : null,
+        importance:
+          typeof body.importance === "number" ? body.importance : undefined,
+      }),
+    );
+  });
+
+  app.patch("/api/memories/:id", async (request) => {
+    const body = objectBody(request);
+    if (
+      body.kind !== undefined &&
+      (typeof body.kind !== "string" ||
+        !MEMORY_KINDS.has(body.kind as MemoryRecord["kind"]))
+    ) {
+      throw new ServiceError(400, "INVALID_MEMORY_KIND", "Unknown memory kind");
+    }
+    if (
+      body.content !== undefined &&
+      (typeof body.content !== "string" ||
+        !body.content.trim() ||
+        body.content.length > 1000)
+    ) {
+      throw new ServiceError(400, "INVALID_MEMORY_CONTENT", "Invalid memory content");
+    }
+    if (
+      body.importance !== undefined &&
+      (typeof body.importance !== "number" ||
+        body.importance < 0 ||
+        body.importance > 1)
+    ) {
+      throw new ServiceError(
+        400,
+        "INVALID_MEMORY_IMPORTANCE",
+        "importance must be between 0 and 1",
+      );
+    }
+    return service.updateMemory(idParam(request), {
+      ...(typeof body.kind === "string"
+        ? { kind: body.kind as MemoryRecord["kind"] }
+        : {}),
+      ...(typeof body.content === "string"
+        ? { content: body.content.trim() }
+        : {}),
+      ...(typeof body.importance === "number"
+        ? { importance: body.importance }
+        : {}),
+    });
+  });
+
+  app.delete("/api/memories/:id", async (request, reply) => {
+    service.deleteMemory(idParam(request));
+    return reply.code(204).send();
+  });
+
+  app.delete("/api/memories", async (_request, reply) => {
+    const deleted = service.clearMemories();
+    return reply.send({ deleted });
+  });
+
+  app.post("/api/openings/import", async (request, reply) =>
+    sendCreated(reply, service.importOpenings(objectBody(request))),
+  );
+
+  app.get("/api/openings/imports", async (request) => {
+    const query = request.query as { limit?: string };
+    const limit = query.limit === undefined ? 50 : Number.parseInt(query.limit, 10);
+    if (!Number.isFinite(limit)) {
+      throw new ServiceError(400, "INVALID_LIMIT", "limit must be a number");
+    }
+    return { imports: service.listOpeningImports(limit) };
+  });
+
+  app.get("/api/settings/provider", async () => service.providerConfig());
+
+  app.put("/api/settings/provider", async (request) =>
+    service.setProviderConfig(objectBody(request)),
+  );
+
+  app.get("/api/settings/provider/credential", async () =>
+    service.providerCredentialStatus(),
+  );
+
+  app.put("/api/settings/provider/credential", async (request) =>
+    service.setProviderCredential(objectBody(request)),
+  );
+
+  app.delete("/api/settings/provider/credential", async () =>
+    service.clearProviderCredential(),
+  );
+
+  app.post("/api/settings/provider/models", async (request) =>
+    service.providerModels(objectBody(request)),
+  );
+
+  app.get("/api/settings/companion", async () => service.companionSettings());
+
+  app.put("/api/settings/companion", async (request) =>
+    service.setCompanionSettings(objectBody(request)),
+  );
+
+  app.delete("/api/data", async (request, reply) => {
+    const body = objectBody(request);
+    if (body.confirm !== "CLEAR_ALL_LOCAL_DATA") {
+      throw new ServiceError(
+        400,
+        "CONFIRMATION_REQUIRED",
+        "Set confirm to CLEAR_ALL_LOCAL_DATA",
+      );
+    }
+    await service.clearAllData();
+    return reply.code(204).send();
+  });
+
+  if (dependencies.staticRoot) {
+    await app.register(fastifyStatic, {
+      root: dependencies.staticRoot,
+      prefix: "/",
+      index: ["index.html"],
+      cacheControl: false,
+    });
+  }
+
+  return { app, service, events };
+}

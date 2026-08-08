@@ -1,0 +1,17 @@
+{
+  "name": "DS 娘 · 情感象棋",
+  "short_name": "DS 娘象棋",
+  "description": "一个会记住棋局与心情的本地象棋伴侣。",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#efe7d9",
+  "theme_color": "#123147",
+  "icons": [
+    {
+      "src": "/whale-mark.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,162 @@
+.theme-night {
+  --page: #08141d;
+  --surface: #10232d;
+  --surface-strong: #142a35;
+  --ink: #e7eeeb;
+  --muted: #8da0a7;
+  --line: rgba(207, 226, 228, 0.15);
+  --accent: #4d86d3;
+  --accent-dark: #326cae;
+  --accent-soft: #183b50;
+  --warm: #e39a6e;
+  --chat: #071019;
+  --chat-ink: #e8f1f3;
+  --board: #a88857;
+  --board-deep: #49371f;
+  --piece: #e8d4aa;
+  --shadow: 0 30px 80px rgba(0, 0, 0, 0.38);
+}
+
+.theme-night .ambient-one {
+  border-color: rgba(86, 149, 211, 0.25);
+  box-shadow: 0 0 120px rgba(48, 109, 174, 0.1);
+}
+
+.theme-night .ambient-two {
+  border-color: rgba(227, 154, 110, 0.16);
+}
+
+.theme-night .topbar {
+  background: rgba(8, 20, 29, 0.84);
+}
+
+.theme-night .game-column {
+  border-color: rgba(218, 231, 231, 0.11);
+  background: rgba(16, 35, 45, 0.86);
+}
+
+.theme-night .board-wrap {
+  box-shadow:
+    inset 0 0 0 8px rgba(232, 212, 170, 0.08),
+    inset 0 0 45px rgba(30, 20, 10, 0.32),
+    0 18px 48px rgba(0, 0, 0, 0.36);
+}
+
+.theme-night .piece-black {
+  color: #18272d;
+}
+
+.theme-manga {
+  --page: #eee5d5;
+  --surface: #fffaf0;
+  --surface-strong: #fffdf6;
+  --ink: #161a1c;
+  --muted: #61696d;
+  --line: rgba(20, 24, 26, 0.24);
+  --accent: #2f63bd;
+  --accent-dark: #244e94;
+  --accent-soft: #e1e9f7;
+  --warm: #d46343;
+  --chat: #f8f4e9;
+  --chat-ink: #161a1c;
+  --board: #e3c58d;
+  --board-deep: #4d3a28;
+  --piece: #fff7e5;
+  --shadow: 8px 8px 0 rgba(25, 28, 30, 0.88);
+}
+
+.theme-manga .ambient-shape {
+  border: 2px dashed rgba(36, 78, 148, 0.18);
+  border-radius: 42% 58% 46% 54%;
+}
+
+.theme-manga .topbar {
+  border-bottom: 2px solid var(--ink);
+  background: rgba(238, 229, 213, 0.94);
+}
+
+.theme-manga .brand-mark,
+.theme-manga .turn-mark,
+.theme-manga .theme-switcher,
+.theme-manga .top-actions > button,
+.theme-manga .game-column,
+.theme-manga .companion-panel {
+  border-width: 2px;
+  border-color: var(--ink);
+}
+
+.theme-manga .brand-mark {
+  background: var(--ink);
+  color: var(--surface-strong);
+}
+
+.theme-manga .game-column,
+.theme-manga .companion-panel {
+  border-radius: 4px;
+}
+
+.theme-manga .companion-panel {
+  color: var(--chat-ink);
+}
+
+.theme-manga .companion-header,
+.theme-manga .chat-input {
+  border-color: rgba(20, 24, 26, 0.26);
+  background: transparent;
+}
+
+.theme-manga .companion-identity > p,
+.theme-manga .message-copy p,
+.theme-manga .chat-input textarea {
+  color: var(--ink);
+}
+
+.theme-manga .ai-badge,
+.theme-manga .connection-line,
+.theme-manga .message-copy > span,
+.theme-manga .timeline-event,
+.theme-manga .chat-input textarea::placeholder {
+  color: rgba(22, 26, 28, 0.55);
+  border-color: rgba(22, 26, 28, 0.25);
+}
+
+.theme-manga .message-copy p {
+  border: 2px solid var(--ink);
+  border-radius: 18px;
+  background: #fffdf6;
+  box-shadow: 3px 3px 0 var(--ink);
+}
+
+.theme-manga .message-user .message-copy p {
+  background: #dfe8f8;
+  color: var(--ink);
+}
+
+.theme-manga .chat-input textarea {
+  border: 2px solid var(--ink);
+  border-radius: 4px;
+  background: #fffdf6;
+}
+
+.theme-manga .chat-input button {
+  border: 2px solid var(--ink);
+  border-radius: 4px;
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 3px 3px 0 var(--ink);
+}
+
+.theme-manga .companion-portrait {
+  border: 2px solid var(--ink);
+  border-radius: 4px;
+  box-shadow: 4px 4px 0 var(--ink);
+}
+
+.theme-manga .presence-dot,
+.theme-manga .control-note i {
+  border: 1px solid var(--ink);
+}
+
+.theme-manga .timeline-line {
+  background: rgba(22, 26, 28, 0.22);
+}
