@@ -138,5 +138,8 @@ export function replayAnalysisToView(report: ReplayAnalysisReport): ReplayAnalys
     moves,
     red: stats.red,
     black: stats.black,
+    powerProfile: report.powerProfile,
+    threadsUsed: report.threadsUsed,
+    threadsAvailable: report.threadsAvailable,
   };
 }

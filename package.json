@@ -15,10 +15,12 @@
     "dev:server": "npm --workspace @ds-companion/server run dev",
     "dev:web": "npm --workspace @ds-companion/web run dev",
     "build": "npm run build --workspaces --if-present",
-    "test": "npm run test --workspaces --if-present",
+    "test": "npm run test:scripts && npm run test --workspaces --if-present",
+    "test:scripts": "node --test scripts/start.test.mjs",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "prestart": "npm run build",
-    "start": "npm --workspace @ds-companion/server run start"
+    "start": "node scripts/start.mjs",
+    "start:lan": "node scripts/start.mjs --mode lan",
+    "start:termux": "node scripts/start.mjs --mode termux"
   },
   "devDependencies": {
     "concurrently": "^9.2.1",

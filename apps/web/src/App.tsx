@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { ApiError, api, subscribeToGame } from "./api";
 import type { BoardMotionPosition } from "./board-motion";
 import { Board } from "./components/Board";
@@ -11,9 +11,20 @@ import {
   type BoundReplayBoardHint,
 } from "./components/ReplayAnalysisPanel";
 import { ReplayDrawerContent } from "./components/ReplayDrawerContent";
+import { ReplayVariationPanel } from "./components/ReplayVariationPanel";
 import { ThemeSwitcher } from "./components/ThemeSwitcher";
 import { buildReplayFrame, clampReplayIndex, qualitativeMoveReview } from "./replay";
 import { toReplayDiscussionTurns } from "./replay-chat";
+import {
+  INITIAL_REPLAY_VARIATION_STATE,
+  reduceReplayVariation,
+  replayVariationBoardHint,
+  replayVariationMoveList,
+  replayVariationTimeline,
+  variationHintMatchesPosition,
+  variationPositionMatchesRoot,
+  type ReplayVariationRoot,
+} from "./replay-variation";
 import {
   INITIAL_CHAT_STREAM_STATE,
   chatRequestIdentityMatches,
@@ -39,6 +50,7 @@ import {
   type PikafishSettings,
   type PikafishStatus,
   type ProviderSettings,
+  type ReplayVariationPowerProfile,
   type ServerEvent,
   type ThemeName,
   type TimelineMessage,
@@ -139,6 +151,13 @@ export default function App() {
     fallbackPikafishStatus,
   );
   const [replay, setReplay] = useState<ReplaySession | null>(null);
+  const [variation, dispatchVariation] = useReducer(
+    reduceReplayVariation,
+    INITIAL_REPLAY_VARIATION_STATE,
+  );
+  const [variationPowerProfile, setVariationPowerProfile] =
+    useState<ReplayVariationPowerProfile>("max");
+  const [variationHintRefresh, setVariationHintRefresh] = useState(0);
   const [replayBoardHint, setReplayBoardHint] = useState<BoundReplayBoardHint | null>(null);
   const [replayDiscussion, setReplayDiscussion] = useState<TimelineMessage[]>([]);
   const [replayChatBusy, setReplayChatBusy] = useState(false);
@@ -163,6 +182,13 @@ export default function App() {
     frameIndex: number;
   } | null>(null);
   const replaySessionSequence = useRef(0);
+  const variationSessionSequence = useRef(0);
+  const variationPositionSequence = useRef(0);
+  const variationPositionAbort = useRef<AbortController | null>(null);
+  const variationHintSequence = useRef(0);
+  const variationHintAbort = useRef<AbortController | null>(null);
+  const variationRef = useRef(variation);
+  variationRef.current = variation;
 
   useEffect(() => {
     localStorage.setItem("ds-companion-theme", theme);
@@ -175,6 +201,10 @@ export default function App() {
     liveChatAbort.current?.abort();
     replayChatRequestSequence.current += 1;
     replayChatAbort.current?.abort();
+    variationPositionSequence.current += 1;
+    variationPositionAbort.current?.abort();
+    variationHintSequence.current += 1;
+    variationHintAbort.current?.abort();
   }, []);
 
   useEffect(() => {
@@ -305,6 +335,11 @@ export default function App() {
   const replayFrame = replay ? buildReplayFrame(replayGame, replay.index) : null;
   const displayGame = replayFrame?.snapshot ?? game;
   const isReplaying = replay !== null;
+  const variationActive = variation.root !== null;
+  const variationTimeline = useMemo(
+    () => replayVariationTimeline(variation.position),
+    [variation.position],
+  );
   const replayIdentity = replay
     ? {
         sessionId: replay.sessionId,
@@ -328,6 +363,85 @@ export default function App() {
     replay?.index,
     replayGame.boardVersion,
   ]);
+
+  useEffect(() => {
+    const root = variation.root;
+    if (!root) return;
+    if (
+      !replay ||
+      replay.gameId !== root.gameId ||
+      replayGame.boardVersion !== root.mainlineBoardVersion
+    ) {
+      closeReplayVariation();
+      setToast("原棋谱已经变化，临时试走已安全退出。");
+    }
+  }, [
+    replay?.gameId,
+    replayGame.boardVersion,
+    variation.root?.sessionId,
+  ]);
+
+  useEffect(() => {
+    const root = variation.root;
+    const position = variation.position;
+    if (!root || !position || !variationPositionMatchesRoot(position, root)) return;
+
+    variationHintSequence.current += 1;
+    variationHintAbort.current?.abort();
+    const sequence = variationHintSequence.current;
+    const controller = new AbortController();
+    variationHintAbort.current = controller;
+    const positionKey = position.positionKey;
+    dispatchVariation({ type: "hint.requested", positionKey });
+
+    void api.replayVariationHint(
+      root.gameId,
+      {
+        rootFrameIndex: root.rootFrameIndex,
+        expectedBoardVersion: root.mainlineBoardVersion,
+        moves: replayVariationMoveList(position),
+        powerProfile: variationPowerProfile,
+      },
+      controller.signal,
+    ).then((hint) => {
+      const current = variationRef.current;
+      if (
+        controller.signal.aborted ||
+        sequence !== variationHintSequence.current ||
+        current.root?.sessionId !== root.sessionId ||
+        !variationHintMatchesPosition(hint, current.position)
+      ) {
+        return;
+      }
+      dispatchVariation({ type: "hint.accepted", hint });
+    }).catch((error) => {
+      const current = variationRef.current;
+      if (
+        controller.signal.aborted ||
+        sequence !== variationHintSequence.current ||
+        current.root?.sessionId !== root.sessionId ||
+        current.position?.positionKey !== positionKey
+      ) {
+        return;
+      }
+      dispatchVariation({
+        type: "hint.failed",
+        positionKey,
+        message: error instanceof Error ? error.message : "皮卡鱼提示没有算出来",
+      });
+    }).finally(() => {
+      if (sequence === variationHintSequence.current) {
+        variationHintAbort.current = null;
+      }
+    });
+
+    return () => controller.abort();
+  }, [
+    variation.root?.sessionId,
+    variation.position?.positionKey,
+    variationPowerProfile,
+    variationHintRefresh,
+  ]);
   const latestReplayReply = [...replayDiscussion]
     .reverse()
     .find((message) => message.role === "companion");
@@ -341,7 +455,9 @@ export default function App() {
         ...displayGame,
         messages: [...displayGame.messages, ...replayDiscussion],
         expression: latestReplayReply?.expression ?? displayGame.expression,
-        statusText: "陪你把这一手慢慢看清楚",
+        statusText: variationActive
+          ? "临时试走中，返回原谱后我们再接着聊"
+          : "陪你把这一手慢慢看清楚",
       }
     : {
         ...displayGame,
@@ -412,6 +528,16 @@ export default function App() {
         return;
       }
       const total = replayGame.moves.length;
+      if (variationRef.current.root) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          closeReplayVariation();
+        } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
+          event.preventDefault();
+          void undoReplayVariation();
+        }
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         exitReplay();
@@ -434,7 +560,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [replay, replayGame.id, replayGame.moves.length, drawer, confirmResign, confirmClearData]);
+  }, [replay, replayGame.id, replayGame.moves.length, drawer, confirmResign, confirmClearData, variationActive]);
 
   useEffect(() => {
     if (!toast) return;
@@ -628,7 +754,137 @@ export default function App() {
     setReplayDiscussion([]);
   }
 
+  function cancelReplayVariationRequests() {
+    variationPositionSequence.current += 1;
+    variationPositionAbort.current?.abort();
+    variationPositionAbort.current = null;
+    variationHintSequence.current += 1;
+    variationHintAbort.current?.abort();
+    variationHintAbort.current = null;
+  }
+
+  function closeReplayVariation() {
+    cancelReplayVariationRequests();
+    variationRef.current = INITIAL_REPLAY_VARIATION_STATE;
+    dispatchVariation({ type: "close" });
+    setReplay((current) => current ? { ...current, playing: false } : current);
+  }
+
+  async function requestReplayVariationPosition(
+    root: ReplayVariationRoot,
+    moves: string[],
+  ) {
+    variationPositionSequence.current += 1;
+    variationPositionAbort.current?.abort();
+    const sequence = variationPositionSequence.current;
+    const controller = new AbortController();
+    variationPositionAbort.current = controller;
+    variationHintSequence.current += 1;
+    variationHintAbort.current?.abort();
+    variationHintAbort.current = null;
+    dispatchVariation({ type: "position.requested" });
+
+    try {
+      const position = await api.replayVariationPosition(
+        root.gameId,
+        {
+          rootFrameIndex: root.rootFrameIndex,
+          expectedBoardVersion: root.mainlineBoardVersion,
+          moves,
+        },
+        controller.signal,
+      );
+      const current = variationRef.current;
+      if (
+        controller.signal.aborted ||
+        sequence !== variationPositionSequence.current ||
+        current.root?.sessionId !== root.sessionId ||
+        !variationPositionMatchesRoot(position, root)
+      ) {
+        return;
+      }
+      dispatchVariation({ type: "position.accepted", position });
+    } catch (error) {
+      const current = variationRef.current;
+      if (
+        controller.signal.aborted ||
+        sequence !== variationPositionSequence.current ||
+        current.root?.sessionId !== root.sessionId
+      ) {
+        return;
+      }
+      if (
+        error instanceof ApiError &&
+        (error.code === "BOARD_VERSION_CONFLICT" || error.code === "REPLAY_VARIATION_CHANGED")
+      ) {
+        closeReplayVariation();
+        setToast("原棋谱已经变化，这条试走分支已退出。");
+        return;
+      }
+      const message = error instanceof ApiError && error.code === "ILLEGAL_VARIATION_MOVE"
+        ? "这一步在试走局面里不合法，棋盘没有改变。"
+        : error instanceof Error
+          ? error.message
+          : "试走局面没有建立成功";
+      dispatchVariation({ type: "position.failed", message });
+      setToast(message);
+    } finally {
+      if (sequence === variationPositionSequence.current) {
+        variationPositionAbort.current = null;
+      }
+    }
+  }
+
+  async function startReplayVariation() {
+    if (!replay || !replayFrame || variationRef.current.root || !connected) return;
+    cancelReplayChatRequest();
+    setReplay((current) => current ? { ...current, playing: false } : current);
+    const root: ReplayVariationRoot = {
+      sessionId: ++variationSessionSequence.current,
+      gameId: replay.gameId,
+      rootFrameIndex: replayFrame.index,
+      mainlineBoardVersion: replayGame.boardVersion,
+    };
+    variationRef.current = reduceReplayVariation(variationRef.current, {
+      type: "start",
+      root,
+    });
+    dispatchVariation({ type: "start", root });
+    await requestReplayVariationPosition(root, []);
+  }
+
+  async function handleReplayVariationMove(move: string) {
+    const current = variationRef.current;
+    const root = current.root;
+    const position = current.position;
+    if (
+      !root ||
+      !position ||
+      current.positionPending ||
+      position.moves.length >= 128 ||
+      !position.legalMoves.includes(move)
+    ) {
+      return;
+    }
+    await requestReplayVariationPosition(root, [
+      ...replayVariationMoveList(position),
+      move,
+    ]);
+  }
+
+  async function undoReplayVariation() {
+    const current = variationRef.current;
+    const root = current.root;
+    const position = current.position;
+    if (!root || !position || current.positionPending || position.moves.length === 0) return;
+    await requestReplayVariationPosition(
+      root,
+      replayVariationMoveList(position).slice(0, -1),
+    );
+  }
+
   function exitReplay() {
+    closeReplayVariation();
     clearReplayDiscussion();
     setReplay(null);
   }
@@ -892,6 +1148,7 @@ export default function App() {
   function startCurrentReplay(index = 0) {
     if (game.moves.length === 0) return;
     cancelHistoryLoad();
+    closeReplayVariation();
     clearReplayDiscussion();
     setReplay({
       source: "current",
@@ -916,6 +1173,7 @@ export default function App() {
       if (controller.signal.aborted || sequence !== historyLoadSequence.current) {
         return;
       }
+      closeReplayVariation();
       clearReplayDiscussion();
       setReplay({
         source: "history",
@@ -940,6 +1198,7 @@ export default function App() {
   }
 
   function seekReplay(index: number) {
+    if (variationRef.current.root) return;
     const nextIndex = clampReplayIndex(index, replayGame.moves.length);
     if (replay && nextIndex !== replay.index) cancelReplayChatRequest();
     setReplay((current) => {
@@ -953,6 +1212,7 @@ export default function App() {
   }
 
   function toggleReplay() {
+    if (variationRef.current.root) return;
     if (replay && !replay.playing && replay.index >= replayGame.moves.length) {
       cancelReplayChatRequest();
     }
@@ -967,6 +1227,7 @@ export default function App() {
   }
 
   function focusReplayChat() {
+    if (variationRef.current.root) return;
     setReplay((current) => current ? { ...current, playing: false } : current);
     window.requestAnimationFrame(() => {
       const input = document.getElementById("message-input");
@@ -975,20 +1236,37 @@ export default function App() {
   }
 
   const currentReplayMove = replayFrame?.move;
-  const latestMove = isReplaying ? currentReplayMove : game.moves.at(-1);
+  const variationLastMove = variationTimeline.at(-1);
+  const latestMove = variationActive
+    ? variationLastMove ?? currentReplayMove
+    : isReplaying
+      ? currentReplayMove
+      : game.moves.at(-1);
   const replayReview = currentReplayMove ? qualitativeMoveReview(currentReplayMove) : undefined;
+  const boardFen = variation.position?.fen ?? displayGame.fen;
+  const boardTurn = variation.position?.turn ?? displayGame.turn;
   const boardMotionPosition = useMemo<BoardMotionPosition>(
     () => ({
-      scope: replay
-        ? `replay:${replay.sessionId}:${replay.gameId}`
-        : `live:${game.id}`,
-      mode: isReplaying ? "replay" : "play",
-      index: isReplaying ? replayFrame?.index ?? 0 : game.moves.length,
-      fen: displayGame.fen,
-      timeline: isReplaying ? replayGame.moves : game.moves,
+      scope: variation.root
+        ? `variation:${variation.root.sessionId}:${variation.root.gameId}:${variation.root.rootFrameIndex}`
+        : replay
+          ? `replay:${replay.sessionId}:${replay.gameId}`
+          : `live:${game.id}`,
+      mode: variation.root ? "variation" : isReplaying ? "replay" : "play",
+      index: variation.root
+        ? variationTimeline.length
+        : isReplaying
+          ? replayFrame?.index ?? 0
+          : game.moves.length,
+      fen: boardFen,
+      timeline: variation.root
+        ? variationTimeline
+        : isReplaying
+          ? replayGame.moves
+          : game.moves,
     }),
     [
-      displayGame.fen,
+      boardFen,
       game.id,
       game.moves,
       isReplaying,
@@ -996,6 +1274,8 @@ export default function App() {
       replay?.sessionId,
       replayFrame?.index,
       replayGame.moves,
+      variation.root?.sessionId,
+      variationTimeline,
     ],
   );
   const activeReplayBoardHint = replay && replayBoardHint &&
@@ -1008,8 +1288,15 @@ export default function App() {
       : replayBoardHint.playedMove === currentReplayMove?.iccs)
     ? replayBoardHint
     : null;
+  const activeBoardHint = variationActive
+    ? replayVariationBoardHint(variation.hint, variation.position)
+    : activeReplayBoardHint;
   const turnLabel =
-    isReplaying
+    variationActive
+      ? variation.position
+        ? `试走 · 分支第 ${variation.position.moves.length} 手`
+        : "试走 · 正在建立分支"
+      : isReplaying
       ? `复盘 · ${replayFrame?.index ?? 0}/${replayFrame?.total ?? 0} 手`
       : game.status === "playing"
       ? game.turn === "red"
@@ -1034,10 +1321,10 @@ export default function App() {
         </div>
 
         <div className="game-state">
-          <span className="turn-mark">{displayGame.turn === "red" ? "红" : "黑"}</span>
+          <span className="turn-mark">{boardTurn === "red" ? "红" : "黑"}</span>
           <div>
             <strong>{turnLabel}</strong>
-            <span>{latestMove ? `${isReplaying ? "当前" : "刚才"}：${latestMove.notation}` : isReplaying ? "开局位置" : "新局 · 你执红"}</span>
+            <span>{latestMove ? `${variationActive ? "分支" : isReplaying ? "当前" : "刚才"}：${latestMove.notation}` : isReplaying ? "开局位置" : "新局 · 你执红"}</span>
           </div>
         </div>
 
@@ -1053,12 +1340,18 @@ export default function App() {
           <div className="game-meta">
             <div>
               <span className="meta-kicker">
-                {isReplaying
+                {variationActive
+                  ? `试走分支 · 源自第 ${variation.root?.rootFrameIndex ?? 0} 手 · 已走 ${variation.position?.moves.length ?? 0} 手`
+                  : isReplaying
                   ? `${replay?.source === "history" ? "往局" : "本局"}复盘 · 第 ${replayFrame?.index ?? 0}/${replayFrame?.total ?? 0} 手`
                   : `第 ${Math.floor(game.moves.length / 2) + 1} 回合`}
               </span>
               <h2>
-                {isReplaying
+                {variationActive
+                  ? variationLastMove
+                    ? `${variationLastMove.side === "red" ? "红方" : "黑方"}试走 · ${variationLastMove.notation}`
+                    : "从这个局面探索另一条变化"
+                  : isReplaying
                   ? currentReplayMove
                     ? `${currentReplayMove.side === "red" ? "红方" : "黑方"} · ${currentReplayMove.notation}`
                     : "从棋子尚未移动时开始"
@@ -1070,6 +1363,7 @@ export default function App() {
             <button
               className="record-link"
               type="button"
+              disabled={variationActive}
               onClick={() => void openDrawer("record")}
             >
               {isReplaying ? "切换棋谱" : "棋谱与复盘"} <span>↗</span>
@@ -1077,42 +1371,71 @@ export default function App() {
           </div>
 
           <Board
-            fen={displayGame.fen}
-            turn={displayGame.turn}
-            legalMoves={isReplaying ? [] : game.legalMoves}
-            lastMove={isReplaying ? currentReplayMove?.iccs : game.lastMove}
+            fen={boardFen}
+            turn={boardTurn}
+            legalMoves={variationActive ? variation.position?.legalMoves ?? [] : isReplaying ? [] : game.legalMoves}
+            lastMove={variationActive ? variationLastMove?.iccs : isReplaying ? currentReplayMove?.iccs : game.lastMove}
             motionPosition={boardMotionPosition}
-            reviewHint={activeReplayBoardHint}
-            disabled={busy || !connected || isReplaying || game.status !== "playing"}
+            reviewHint={activeBoardHint}
+            interactiveSide={variationActive ? variation.position?.turn ?? null : undefined}
+            disabled={variationActive
+              ? !connected || variation.positionPending || !variation.position || variation.position.legalMoves.length === 0
+              : busy || !connected || isReplaying || game.status !== "playing"}
             mode={isReplaying ? "replay" : "play"}
-            replayLabel={isReplaying ? `第 ${replayFrame?.index ?? 0}/${replayFrame?.total ?? 0} 手` : undefined}
-            onMove={(move) => void handleMove(move)}
+            replayLabel={variationActive
+              ? `试走分支第 ${variation.position?.moves.length ?? 0} 手`
+              : isReplaying
+                ? `第 ${replayFrame?.index ?? 0}/${replayFrame?.total ?? 0} 手`
+                : undefined}
+            onMove={(move) => variationActive
+              ? void handleReplayVariationMove(move)
+              : void handleMove(move)}
           />
 
           {isReplaying && replayFrame && replay ? (
             <div className="replay-session-tools">
-              <ReplayAnalysisPanel
-                gameId={replay.gameId}
-                boardVersion={replayGame.boardVersion}
-                sessionId={replay.sessionId}
-                userColor={replayGame.userColor}
-                index={replayFrame.index}
-                actualMove={currentReplayMove?.iccs}
-                onSeek={seekReplay}
-                onAskDs={focusReplayChat}
-                onBoardHintChange={setReplayBoardHint}
-              />
+              {variationActive ? (
+                <ReplayVariationPanel
+                  position={variation.position}
+                  hint={variation.hint}
+                  pending={variation.positionPending || variation.hintPending}
+                  error={variation.error}
+                  powerProfile={variationPowerProfile}
+                  onPowerProfileChange={setVariationPowerProfile}
+                  onRetry={() => setVariationHintRefresh((value) => value + 1)}
+                />
+              ) : (
+                <ReplayAnalysisPanel
+                  gameId={replay.gameId}
+                  boardVersion={replayGame.boardVersion}
+                  sessionId={replay.sessionId}
+                  userColor={replayGame.userColor}
+                  index={replayFrame.index}
+                  actualMove={currentReplayMove?.iccs}
+                  onSeek={seekReplay}
+                  onAskDs={focusReplayChat}
+                  onBoardHintChange={setReplayBoardHint}
+                />
+              )}
               <ReplayControls
                 index={replayFrame.index}
                 total={replayFrame.total}
                 playing={replay.playing}
-                moveLabel={currentReplayMove?.notation ?? "开局位置"}
-                reviewLabel={replayReview?.label}
-                reviewTone={replayReview?.tone}
+                moveLabel={variationLastMove?.notation ?? currentReplayMove?.notation ?? "开局位置"}
+                reviewLabel={variationActive ? undefined : replayReview?.label}
+                reviewTone={variationActive ? undefined : replayReview?.tone}
                 sourceLabel={replay.source === "history" ? `往局 · ${new Date(replayGame.createdAt).toLocaleDateString("zh-CN")}` : "本局复盘"}
                 onSeek={seekReplay}
                 onTogglePlay={toggleReplay}
                 onOpenRecord={() => void openDrawer("record")}
+                variation={variation.root ? {
+                  rootIndex: variation.root.rootFrameIndex,
+                  branchPly: variation.position?.moves.length ?? 0,
+                  pending: variation.positionPending,
+                } : undefined}
+                onStartVariation={() => void startReplayVariation()}
+                onUndoVariation={() => void undoReplayVariation()}
+                onExitVariation={closeReplayVariation}
                 onExit={exitReplay}
               />
             </div>
@@ -1142,6 +1465,7 @@ export default function App() {
           replayMode={isReplaying}
           replayFrameIndex={replayFrame?.index ?? 0}
           chatError={isReplaying ? replayChatError : null}
+          chatDisabledReason={variationActive ? "试走分支暂不发送给 DS；返回原谱后可以继续讨论。" : null}
           onChat={isReplaying ? handleReplayChat : handleChat}
         />
       </div>

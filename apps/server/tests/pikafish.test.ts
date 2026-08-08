@@ -138,6 +138,32 @@ test("persistent Pikafish process returns bounded MultiPV guidance, never bestmo
   assert.doesNotMatch(commands, /^OVERLAP /mu, "search requests are serialized");
 });
 
+test("engine process priority is applied best-effort without affecting analysis", async (t) => {
+  const fake = await createFakeEngine("normal");
+  const priorities: Array<{ pid: number; priority: number }> = [];
+  const guide = new PikafishGuide({
+    executablePath: process.execPath,
+    args: [fake.script, fake.log, "normal"],
+    startupTimeoutMs: 500,
+    searchTimeoutPaddingMs: 100,
+    processPriority: 10,
+    setProcessPriority(pid, priority) {
+      priorities.push({ pid, priority });
+      throw new Error("simulated permission failure");
+    },
+  });
+  t.after(async () => {
+    await guide.close();
+    await rm(fake.directory, { recursive: true, force: true });
+  });
+
+  const result = await guide.analyze(FEN, CONFIG);
+  assert.ok(result?.length);
+  assert.equal(priorities.length, 1);
+  assert.ok((priorities[0]?.pid ?? 0) > 0);
+  assert.equal(priorities[0]?.priority, 10);
+});
+
 test("disabled and structurally invalid analyses do not spawn Pikafish", async () => {
   let spawnCalls = 0;
   const guide = new PikafishGuide({

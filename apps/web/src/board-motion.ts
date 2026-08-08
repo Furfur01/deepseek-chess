@@ -2,7 +2,7 @@ import type { MoveRecord } from "./types";
 
 export type BoardMotionPosition = {
   scope: string;
-  mode: "play" | "replay";
+  mode: "play" | "replay" | "variation";
   index: number;
   fen: string;
   timeline: readonly MoveRecord[];
@@ -251,6 +251,36 @@ function planReplay(
   return { kind: "queue", steps: [step] };
 }
 
+function planVariation(
+  previous: BoardMotionPosition,
+  next: BoardMotionPosition,
+): MotionPlan {
+  const delta = next.index - previous.index;
+  if (Math.abs(delta) !== 1) return snap(next);
+  if (
+    previous.index !== previous.timeline.length ||
+    next.index !== next.timeline.length
+  ) {
+    return snap(next);
+  }
+
+  if (delta > 0) {
+    if (!historiesMatch(previous, next, previous.index)) return snap(next);
+    const move = next.timeline[next.index - 1];
+    const step = move ? forwardStep(next.scope, move) : null;
+    return step && validChain(previous.fen, next.fen, [step])
+      ? { kind: "queue", steps: [step] }
+      : snap(next);
+  }
+
+  if (!historiesMatch(previous, next, next.index)) return snap(next);
+  const move = previous.timeline[previous.index - 1];
+  const step = move ? backwardStep(next.scope, move) : null;
+  return step && validChain(previous.fen, next.fen, [step])
+    ? { kind: "queue", steps: [step] }
+    : snap(next);
+}
+
 /**
  * Plans presentation-only board motion. The caller must commit the authoritative
  * game snapshot independently; a motion plan must never advance boardVersion or
@@ -270,7 +300,7 @@ export function planBoardMotion(
   }
   if (reducedMotion) return snap(next);
 
-  return next.mode === "play"
-    ? planLive(previous, next)
-    : planReplay(previous, next);
+  if (next.mode === "play") return planLive(previous, next);
+  if (next.mode === "variation") return planVariation(previous, next);
+  return planReplay(previous, next);
 }

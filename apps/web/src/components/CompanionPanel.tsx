@@ -100,6 +100,7 @@ export function CompanionPanel({
   replayMode = false,
   replayFrameIndex = 0,
   chatError,
+  chatDisabledReason,
   onChat,
 }: {
   game: GameSnapshot;
@@ -108,6 +109,7 @@ export function CompanionPanel({
   replayMode?: boolean;
   replayFrameIndex?: number;
   chatError?: string | null;
+  chatDisabledReason?: string | null;
   onChat: (text: string) => Promise<void>;
 }) {
   const [text, setText] = useState("");
@@ -193,7 +195,7 @@ export function CompanionPanel({
   async function submit(event: FormEvent) {
     event.preventDefault();
     const value = text.trim();
-    if (!value || busy) return;
+    if (!value || busy || chatDisabledReason) return;
     followLatestRef.current = true;
     setText("");
     await onChat(value);
@@ -251,8 +253,8 @@ export function CompanionPanel({
 
       <form className={`chat-input${replayMode ? " is-replay-chat" : ""}`} onSubmit={submit}>
         {replayMode ? (
-          <p className="replay-chat-note">
-            本次讨论仅保留到退出复盘，不写入棋谱或长期记忆。
+          <p className={`replay-chat-note${chatDisabledReason ? " is-disabled" : ""}`}>
+            {chatDisabledReason ?? "本次讨论仅保留到退出复盘，不写入棋谱或长期记忆。"}
           </p>
         ) : null}
         <label className="sr-only" htmlFor="message-input">
@@ -264,9 +266,17 @@ export function CompanionPanel({
           maxLength={500}
           rows={1}
           placeholder={
-            !connected ? "启动本地服务后就能聊天" : busy ? "她正在想这一手…" : replayMode ? "问问她这一手，或接着聊刚才的话…" : "边下边聊吧"
+            !connected
+              ? "启动本地服务后就能聊天"
+              : chatDisabledReason
+                ? "返回原谱后继续和 DS 讨论"
+                : busy
+                  ? "她正在想这一手…"
+                  : replayMode
+                    ? "问问她这一手，或接着聊刚才的话…"
+                    : "边下边聊吧"
           }
-          disabled={!connected}
+          disabled={!connected || Boolean(chatDisabledReason)}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey) {
@@ -275,7 +285,7 @@ export function CompanionPanel({
             }
           }}
         />
-        <button type="submit" disabled={!connected || !text.trim() || busy}>
+        <button type="submit" disabled={!connected || !text.trim() || busy || Boolean(chatDisabledReason)}>
           发送
         </button>
       </form>

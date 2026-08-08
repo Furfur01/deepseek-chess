@@ -719,6 +719,9 @@ describe("professional replay analysis API boundary", () => {
       analysisId: "analysis-1",
       revision: 0,
       boardVersion: 12,
+      powerProfile: "max",
+      threadsUsed: 16,
+      threadsAvailable: 16,
       state: "queued",
       analyzedFrames: 0,
       totalFrames: 13,
@@ -756,5 +759,100 @@ describe("professional replay analysis API boundary", () => {
     expect(fetchMock.mock.calls[2]![1]?.body).toBe('{"force":true}');
     expect(String(fetchMock.mock.calls[0]![1]?.body)).not.toContain("fen");
     expect(String(fetchMock.mock.calls[0]![1]?.body)).not.toContain("boardVersion");
+  });
+
+  test("cancels one precisely identified remote analysis without a request body", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      jsonResponse({
+        gameId: "game-analysis",
+        analysisId: "analysis-old",
+        cancelled: true,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.cancelReplayAnalysis("game-analysis", "analysis-old");
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/games/game-analysis/replay/analysis/analysis-old",
+      expect.objectContaining({
+        method: "DELETE",
+        cache: "no-store",
+      }),
+    );
+    const init = fetchMock.mock.calls[0]![1];
+    expect(init?.body).toBeUndefined();
+    expect(new Headers(init?.headers).has("content-type")).toBe(false);
+  });
+});
+
+describe("replay variation API boundary", () => {
+  test("sends only the immutable replay root and branch move list", async () => {
+    const position = {
+      gameId: "game-analysis",
+      rootFrameIndex: 6,
+      mainlineBoardVersion: 12,
+      positionKey: "variation-position",
+      rootFen: "root-fen",
+      fen: "branch-fen",
+      turn: "black",
+      phase: "middle",
+      status: { state: "active", check: false },
+      legalMoves: ["a9a8"],
+      moves: [],
+    };
+    const hint = {
+      gameId: "game-analysis",
+      rootFrameIndex: 6,
+      mainlineBoardVersion: 12,
+      positionKey: "variation-position",
+      fen: "branch-fen",
+      turn: "black",
+      powerProfile: "max",
+      threadsUsed: 16,
+      threadsAvailable: 16,
+      state: "complete",
+      depth: 18,
+      score: { cp: 15 },
+      wdl: { win: 400, draw: 350, loss: 250 },
+      lines: [],
+    };
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(position))
+      .mockResolvedValueOnce(jsonResponse(hint));
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+
+    await api.replayVariationPosition(
+      "game-analysis",
+      { rootFrameIndex: 6, expectedBoardVersion: 12, moves: ["h2e2"] },
+      controller.signal,
+    );
+    await api.replayVariationHint(
+      "game-analysis",
+      {
+        rootFrameIndex: 6,
+        expectedBoardVersion: 12,
+        moves: ["h2e2"],
+        powerProfile: "max",
+      },
+      controller.signal,
+    );
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/games/game-analysis/replay/variation/position",
+      "/api/games/game-analysis/replay/variation/hint",
+    ]);
+    expect(fetchMock.mock.calls[0]![1]).toEqual(expect.objectContaining({
+      method: "POST",
+      signal: controller.signal,
+      cache: "no-store",
+      body: '{"rootFrameIndex":6,"expectedBoardVersion":12,"moves":["h2e2"]}',
+    }));
+    expect(fetchMock.mock.calls[1]![1]?.body).toBe(
+      '{"rootFrameIndex":6,"expectedBoardVersion":12,"moves":["h2e2"],"powerProfile":"max"}',
+    );
+    expect(String(fetchMock.mock.calls[0]![1]?.body)).not.toContain("fen");
   });
 });

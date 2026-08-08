@@ -9,7 +9,7 @@ import {
   classifyReplayCentipawnLoss,
   classifyReplayExpectedLoss,
 } from "../src/replay-analysis.ts";
-import { CompanionService } from "../src/service.ts";
+import { CompanionService, ServiceError } from "../src/service.ts";
 import type {
   CompanionMoveContext,
   CompanionProviderPort,
@@ -650,6 +650,57 @@ test("cache reuses reports, force replaces them, and API rejects client board co
   }
 });
 
+test("completed replay analysis cancellation is idempotent and empty JSON is a client error", async () => {
+  const database = new CompanionDatabase(":memory:");
+  const { app, service } = await createApp({
+    database,
+    core: new ReviewCore(),
+    provider: new FakeProvider(),
+    replayPikafishGuide: new ExactReviewGuide(),
+  });
+  try {
+    const view = await gameWithRound(service);
+    const started = await app.inject({
+      method: "POST",
+      url: `/api/games/${view.game.id}/replay/analysis`,
+      payload: {},
+    });
+    const analysisId = (started.json() as ReplayAnalysisReport).analysisId;
+    const completed = await terminalReport(service, view.game.id);
+    assert.equal(completed.state, "complete");
+    assert.equal(completed.analysisId, analysisId);
+
+    const malformed = await app.inject({
+      method: "DELETE",
+      url: `/api/games/${view.game.id}/replay/analysis/${analysisId}`,
+      headers: { "content-type": "application/json" },
+    });
+    assert.equal(malformed.statusCode, 400);
+    assert.deepEqual(malformed.json(), {
+      error: {
+        code: "INVALID_BODY",
+        message: "JSON request body cannot be empty",
+      },
+    });
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const cancelled = await app.inject({
+        method: "DELETE",
+        url: `/api/games/${view.game.id}/replay/analysis/${analysisId}`,
+      });
+      assert.equal(cancelled.statusCode, 200);
+      assert.deepEqual(cancelled.json(), {
+        gameId: view.game.id,
+        analysisId,
+        cancelled: false,
+      });
+    }
+  } finally {
+    await app.close();
+    database.close();
+  }
+});
+
 test("missing engine degrades without presenting persisted labels as formal grades", async () => {
   const guide = new NullReplayGuide();
   const { database, service } = fixture(guide);
@@ -702,6 +753,152 @@ test("mainline changes mark a running report stale and cancel its analysis", asy
     assert.equal(report.reason, "MAINLINE_CHANGED");
   } finally {
     await service.closeReplayAnalyses();
+    database.close();
+  }
+});
+
+test("settings invalidation gates new replay starts until every old task is aborted", async () => {
+  let started = false;
+  let aborted = false;
+  let releaseFirst: (() => void) | undefined;
+  let calls = 0;
+  class SlowInvalidationGuide extends NullReplayGuide {
+    override analyzeReplayFrame(
+      _input: PikafishReplayAnalysisRequest,
+      _config: PikafishConfig,
+      signal?: AbortSignal,
+    ): Promise<null> {
+      calls += 1;
+      if (calls > 1) return Promise.resolve(null);
+      started = true;
+      return new Promise((resolve) => {
+        releaseFirst = () => resolve(null);
+        signal?.addEventListener(
+          "abort",
+          () => {
+            aborted = true;
+          },
+          { once: true },
+        );
+      });
+    }
+  }
+
+  const { database, service } = fixture(new SlowInvalidationGuide());
+  try {
+    const view = await gameWithRound(service);
+    const old = service.startReplayAnalysis(view.game.id);
+    for (let attempt = 0; attempt < 50 && !started; attempt += 1) await sleep(2);
+    assert.equal(started, true);
+
+    const changed = {
+      ...database.getPikafishConfig(),
+      moveTimeMs: database.getPikafishConfig().moveTimeMs + 1,
+    };
+    const saving = service.setPikafishConfig(changed);
+    for (let attempt = 0; attempt < 50 && !aborted; attempt += 1) await sleep(2);
+    assert.equal(aborted, true);
+    assert.throws(
+      () => service.startReplayAnalysis(view.game.id),
+      (error: unknown) =>
+        error instanceof ServiceError && error.code === "REPLAY_ANALYSIS_BUSY",
+    );
+
+    releaseFirst?.();
+    assert.deepEqual(await saving, changed);
+    const restarted = service.startReplayAnalysis(view.game.id);
+    assert.notEqual(restarted.analysisId, old.analysisId);
+    const terminal = await terminalReport(service, view.game.id);
+    assert.equal(terminal.analysisId, restarted.analysisId);
+    assert.equal(terminal.state, "degraded");
+  } finally {
+    releaseFirst?.();
+    await service.closeReplayAnalyses();
+    database.close();
+  }
+});
+
+test("analysis cancellation is idempotent and an old analysis id cannot cancel its replacement", async () => {
+  class CancellableGuide extends NullReplayGuide {
+    readonly signals: AbortSignal[] = [];
+
+    override analyzeReplayFrame(
+      _input: PikafishReplayAnalysisRequest,
+      _config: PikafishConfig,
+      signal?: AbortSignal,
+    ): Promise<null> {
+      if (!signal) return Promise.resolve(null);
+      this.signals.push(signal);
+      return new Promise((resolve) => {
+        signal.addEventListener("abort", () => resolve(null), { once: true });
+      });
+    }
+  }
+
+  const database = new CompanionDatabase(":memory:");
+  const guide = new CancellableGuide();
+  const { app, service } = await createApp({
+    database,
+    core: new ReviewCore(),
+    provider: new FakeProvider(),
+    replayPikafishGuide: guide,
+  });
+  try {
+    const view = await gameWithRound(service);
+    const firstResponse = await app.inject({
+      method: "POST",
+      url: `/api/games/${view.game.id}/replay/analysis`,
+      payload: {},
+    });
+    const first = firstResponse.json() as ReplayAnalysisReport;
+    for (let attempt = 0; attempt < 50 && guide.signals.length < 1; attempt += 1) {
+      await sleep(2);
+    }
+    assert.equal(guide.signals.length, 1);
+
+    const secondResponse = await app.inject({
+      method: "POST",
+      url: `/api/games/${view.game.id}/replay/analysis`,
+      payload: { force: true },
+    });
+    const second = secondResponse.json() as ReplayAnalysisReport;
+    assert.notEqual(second.analysisId, first.analysisId);
+    for (let attempt = 0; attempt < 50 && guide.signals.length < 2; attempt += 1) {
+      await sleep(2);
+    }
+    assert.equal(guide.signals.length, 2);
+
+    const oldCancel = await app.inject({
+      method: "DELETE",
+      url: `/api/games/${view.game.id}/replay/analysis/${first.analysisId}`,
+    });
+    assert.equal(oldCancel.statusCode, 200);
+    assert.deepEqual(oldCancel.json(), {
+      gameId: view.game.id,
+      analysisId: first.analysisId,
+      cancelled: false,
+    });
+    assert.equal(guide.signals[1]?.aborted, false);
+
+    const currentCancel = await app.inject({
+      method: "DELETE",
+      url: `/api/games/${view.game.id}/replay/analysis/${second.analysisId}`,
+    });
+    assert.equal(currentCancel.statusCode, 200);
+    assert.equal(currentCancel.json().cancelled, true);
+    assert.equal(guide.signals[1]?.aborted, true);
+
+    const repeated = await app.inject({
+      method: "DELETE",
+      url: `/api/games/${view.game.id}/replay/analysis/${second.analysisId}`,
+    });
+    assert.equal(repeated.statusCode, 200);
+    assert.equal(repeated.json().cancelled, true);
+    const report = service.replayAnalysisReport(view.game.id);
+    assert.equal(report.state, "stale");
+    assert.equal(report.reason, "CANCELLED");
+  } finally {
+    await app.close();
     database.close();
   }
 });

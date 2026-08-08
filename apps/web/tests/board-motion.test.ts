@@ -158,6 +158,26 @@ describe("planBoardMotion", () => {
     expect(planBoardMotion(replay0, replay2)).toEqual({ kind: "snap", fen: FEN_2 });
   });
 
+  test("animates a growing variation and its one-step undo", () => {
+    const root = position({
+      scope: "variation:4:game-a:6",
+      mode: "variation",
+      timeline: [],
+    });
+    const afterMove = position({
+      ...root,
+      index: 1,
+      fen: FEN_1,
+      timeline: [MOVE_1],
+    });
+
+    const [forward] = expectQueue(planBoardMotion(root, afterMove), 1);
+    expect(forward).toMatchObject({ direction: "forward", from: "h2", to: "e2" });
+
+    const [backward] = expectQueue(planBoardMotion(afterMove, root), 1);
+    expect(backward).toMatchObject({ direction: "backward", from: "e2", to: "h2" });
+  });
+
   test("snaps when history, FEN chain, board transition, or ICCS is invalid", () => {
     const validNext = position({ index: 1, fen: FEN_1, timeline: [MOVE_1] });
 

@@ -2,6 +2,7 @@ import {
   spawn as nodeSpawn,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
+import { setPriority as nodeSetPriority } from "node:os";
 
 import type {
   PikafishExactLine,
@@ -61,6 +62,9 @@ export interface PikafishGuideOptions {
   startupTimeoutMs?: number;
   /** Extra wall-clock allowance beyond the requested `go movetime`. */
   searchTimeoutPaddingMs?: number;
+  /** Optional OS priority applied to the spawned engine process. */
+  processPriority?: number;
+  setProcessPriority?: (pid: number, priority: number) => void;
   spawn?: PikafishSpawn;
 }
 
@@ -432,6 +436,8 @@ export class PikafishGuide {
   readonly #cwd: string | undefined;
   readonly #startupTimeoutMs: number;
   readonly #searchTimeoutPaddingMs: number;
+  readonly #processPriority: number | undefined;
+  readonly #setProcessPriority: (pid: number, priority: number) => void;
   readonly #spawn: PikafishSpawn;
 
   #process: ChildProcessWithoutNullStreams | null = null;
@@ -463,6 +469,11 @@ export class PikafishGuide {
       0,
       60_000,
     );
+    this.#processPriority = Number.isFinite(normalizedOptions.processPriority)
+      ? Math.trunc(normalizedOptions.processPriority as number)
+      : undefined;
+    this.#setProcessPriority =
+      normalizedOptions.setProcessPriority ?? nodeSetPriority;
     this.#spawn = normalizedOptions.spawn ?? defaultSpawn;
   }
 
@@ -703,6 +714,17 @@ export class PikafishGuide {
       throw asError(error);
     }
     this.#process = processHandle;
+    if (
+      this.#processPriority !== undefined &&
+      processHandle.pid !== undefined
+    ) {
+      try {
+        this.#setProcessPriority(processHandle.pid, this.#processPriority);
+      } catch {
+        // Priority is a best-effort safeguard; lack of OS permission must not
+        // make an otherwise healthy local engine unavailable.
+      }
+    }
     this.#stdoutBuffer = "";
     processHandle.stdout.setEncoding("utf8");
     processHandle.stdout.on("data", (chunk: string | Buffer) => {

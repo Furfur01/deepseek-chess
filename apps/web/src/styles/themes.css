@@ -247,7 +247,8 @@
   box-shadow: 2px 2px 0 var(--ink);
 }
 
-.theme-manga .replay-analysis-workbench {
+.theme-manga .replay-analysis-workbench,
+.theme-manga .variation-guidance {
   border-top: 2px solid var(--ink);
 }
 
@@ -259,11 +260,19 @@
 }
 
 .theme-manga .analysis-buttons button,
-.theme-manga .analysis-candidates li > b {
+.theme-manga .analysis-candidates li > b,
+.theme-manga .variation-power,
+.theme-manga .variation-candidate-lines li > b,
+.theme-manga .variation-retry {
   border: 2px solid var(--ink);
   border-radius: 3px;
   background: #fffdf6;
   box-shadow: 2px 2px 0 var(--ink);
+}
+
+.theme-manga .variation-power button[aria-pressed="true"] {
+  background: var(--accent);
+  color: #fff;
 }
 
 .theme-manga .analysis-chart {

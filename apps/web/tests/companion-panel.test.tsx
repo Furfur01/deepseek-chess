@@ -92,6 +92,21 @@ describe("streaming companion message", () => {
     expect(html).toContain('class="chat-timeline" aria-live="off"');
     expect(html).toContain('class="sr-only" role="status" aria-live="polite" aria-atomic="true"');
     expect(html).not.toContain("DS 娘回复：");
+
+    const branchHtml = renderToStaticMarkup(
+      <CompanionPanel
+        game={game}
+        connected
+        busy={false}
+        replayMode
+        chatDisabledReason="试走分支暂不发送给 DS；返回原谱后可以继续讨论。"
+        onChat={async () => undefined}
+      />,
+    );
+    expect(branchHtml).toContain("返回原谱后可以继续讨论");
+    expect(branchHtml).toContain("返回原谱后继续和 DS 讨论");
+    expect(branchHtml).toContain("textarea id=\"message-input\"");
+    expect(branchHtml).toContain("disabled");
   });
 });
 

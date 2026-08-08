@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 
 import { CompanionDatabase } from "./database.ts";
+import { resolveReplayPower } from "./replay-power.ts";
 import type {
   Color,
   CorePosition,
@@ -38,6 +39,16 @@ export const REPLAY_ANALYSIS_EXPECTED_LOSS_THRESHOLDS = Object.freeze({
   mistake: 0.25,
 });
 
+export class ReplayAnalysisManagerError extends Error {
+  readonly code: "REPLAY_ANALYSIS_BUSY" | "REPLAY_ANALYSIS_CLOSED";
+
+  constructor(code: ReplayAnalysisManagerError["code"], message: string) {
+    super(message);
+    this.name = "ReplayAnalysisManagerError";
+    this.code = code;
+  }
+}
+
 const MAX_CACHED_TASKS = 6;
 const ICCS_MOVE = /^[a-i][0-9][a-i][0-9]$/u;
 
@@ -56,6 +67,9 @@ interface AnalysisSnapshot {
   signature: string;
   cacheKey: string;
   config: PikafishConfig;
+  powerProfile: "max";
+  threadsUsed: number;
+  threadsAvailable: number;
   moves: PersistedMove[];
   frames: AnalysisFrame[];
 }
@@ -272,6 +286,7 @@ export class ReplayAnalysisManager {
   readonly #core: GameCorePort;
   readonly #guide: PikafishGuidePort | undefined;
   readonly #tasks = new Map<string, AnalysisTask>();
+  #invalidationDepth = 0;
   #closed = false;
 
   constructor(input: {
@@ -285,6 +300,18 @@ export class ReplayAnalysisManager {
   }
 
   start(gameId: string, force = false): ReplayAnalysisReport {
+    if (this.#closed) {
+      throw new ReplayAnalysisManagerError(
+        "REPLAY_ANALYSIS_CLOSED",
+        "Replay analysis is closed",
+      );
+    }
+    if (this.#invalidationDepth > 0) {
+      throw new ReplayAnalysisManagerError(
+        "REPLAY_ANALYSIS_BUSY",
+        "Replay analysis settings are changing; retry after they are saved",
+      );
+    }
     const snapshot = this.#capture(gameId);
     const existing = this.#tasks.get(gameId);
     if (
@@ -309,6 +336,9 @@ export class ReplayAnalysisManager {
       analysisId: randomUUID(),
       revision: 0,
       boardVersion: snapshot.boardVersion,
+      powerProfile: snapshot.powerProfile,
+      threadsUsed: snapshot.threadsUsed,
+      threadsAvailable: snapshot.threadsAvailable,
       state: "queued",
       analyzedFrames: 0,
       totalFrames: snapshot.frames.length,
@@ -357,18 +387,48 @@ export class ReplayAnalysisManager {
   }
 
   async invalidateAll(): Promise<void> {
-    for (const task of this.#tasks.values()) {
-      if (task.report.state === "queued" || task.report.state === "running") {
-        this.#markStale(task, "MAINLINE_CHANGED");
+    this.#invalidationDepth += 1;
+    try {
+      for (const task of this.#tasks.values()) {
+        if (task.report.state === "queued" || task.report.state === "running") {
+          this.#markStale(task, "MAINLINE_CHANGED");
+        }
       }
+      await Promise.allSettled([...this.#tasks.values()].map((task) => task.promise));
+      // start() is gated for the whole invalidation window, so every task in
+      // the map was included in the abort/wait set above.
+      this.#tasks.clear();
+    } finally {
+      this.#invalidationDepth -= 1;
     }
-    await Promise.allSettled([...this.#tasks.values()].map((task) => task.promise));
-    this.#tasks.clear();
+  }
+
+  cancel(
+    gameId: string,
+    analysisId: string,
+  ): { gameId: string; analysisId: string; cancelled: boolean } {
+    const task = this.#tasks.get(gameId);
+    if (!task || task.report.analysisId !== analysisId) {
+      return { gameId, analysisId, cancelled: false };
+    }
+    if (
+      task.report.state === "stale" &&
+      task.report.reason === "CANCELLED"
+    ) {
+      return { gameId, analysisId, cancelled: true };
+    }
+    if (task.report.state !== "queued" && task.report.state !== "running") {
+      return { gameId, analysisId, cancelled: false };
+    }
+    this.#markStale(task, "CANCELLED");
+    return { gameId, analysisId, cancelled: true };
   }
 
   async #run(task: AnalysisTask): Promise<void> {
     if (this.#closed || task.controller.signal.aborted) {
-      this.#markStale(task, "SHUTDOWN");
+      if (!reportIsStale(task.report)) {
+        this.#markStale(task, "SHUTDOWN");
+      }
       return;
     }
     if (!task.snapshot.config.enabled) {
@@ -490,7 +550,11 @@ export class ReplayAnalysisManager {
     const game = this.#database.getGame(gameId);
     if (!game) throw new Error("GAME_NOT_FOUND");
     const moves = this.#database.listMoves(gameId);
-    const config = this.#database.getPikafishConfig();
+    const power = resolveReplayPower(
+      this.#database.getPikafishConfig(),
+      "max",
+    );
+    const config = power.config;
     const signature = mainlineSignature(game, moves);
     const frames: AnalysisFrame[] = [];
     const moveHistory: string[] = [];
@@ -530,6 +594,9 @@ export class ReplayAnalysisManager {
       signature,
       cacheKey: `${signature}|${powerSignature(config)}`,
       config,
+      powerProfile: "max",
+      threadsUsed: power.threadsUsed,
+      threadsAvailable: power.threadsAvailable,
       moves,
       frames,
     };
@@ -562,6 +629,7 @@ export class ReplayAnalysisManager {
       lines.push(verified);
     }
     lines.sort((a, b) => a.rank - b.rank);
+    if (lines[0]?.rank !== 1) lines.length = 0;
     return {
       frameIndex: frame.frameIndex,
       turn: frame.turn,
@@ -731,7 +799,7 @@ export class ReplayAnalysisManager {
 
   #markStale(
     task: AnalysisTask,
-    reason: "MAINLINE_CHANGED" | "SHUTDOWN",
+    reason: "MAINLINE_CHANGED" | "CANCELLED" | "SHUTDOWN",
   ): void {
     if (task.report.state === "stale" && task.report.reason === reason) return;
     task.report.state = "stale";

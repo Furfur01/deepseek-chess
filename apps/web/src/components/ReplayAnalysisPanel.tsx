@@ -23,6 +23,24 @@ export type BoundReplayBoardHint = BoardReviewHint & {
   revision: number;
 };
 
+export type BoundReplayAnalysisIdentity = {
+  gameId: string;
+  boardVersion: number;
+  analysisId: string;
+};
+
+export function replayAnalysisCancellationMatches(
+  identity: BoundReplayAnalysisIdentity | null,
+  expected: { gameId: string; boardVersion: number },
+): identity is BoundReplayAnalysisIdentity {
+  return Boolean(
+    identity &&
+      identity.gameId === expected.gameId &&
+      identity.boardVersion === expected.boardVersion &&
+      identity.analysisId.length > 0,
+  );
+}
+
 export function ReplayAnalysisPanel({
   gameId,
   boardVersion,
@@ -52,6 +70,7 @@ export function ReplayAnalysisPanel({
   const abortRef = useRef<AbortController | null>(null);
   const pollTimer = useRef<number | undefined>(undefined);
   const latestRevision = useRef(-1);
+  const activeAnalysis = useRef<BoundReplayAnalysisIdentity | null>(null);
 
   const view = useMemo(
     () => report ? replayAnalysisToView(report) : null,
@@ -91,6 +110,14 @@ export function ReplayAnalysisPanel({
     abortRef.current = null;
     if (pollTimer.current !== undefined) window.clearTimeout(pollTimer.current);
     pollTimer.current = undefined;
+    const identity = activeAnalysis.current;
+    activeAnalysis.current = null;
+    if (
+      replayAnalysisCancellationMatches(identity, { gameId, boardVersion })
+    ) {
+      void api.cancelReplayAnalysis(identity.gameId, identity.analysisId)
+        .catch(() => undefined);
+    }
   }
 
   function acceptReport(
@@ -107,6 +134,11 @@ export function ReplayAnalysisPanel({
     });
     if (decision !== "accept") return decision;
     latestRevision.current = next.revision;
+    activeAnalysis.current = {
+      gameId: next.gameId,
+      boardVersion: next.boardVersion,
+      analysisId: next.analysisId,
+    };
     setReport(next);
     setError(replayAnalysisError(next));
     return decision;

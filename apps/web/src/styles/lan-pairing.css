@@ -1,0 +1,228 @@
+.lan-pairing-screen {
+  display: grid;
+  min-height: 100vh;
+  min-height: 100dvh;
+  place-items: center;
+  padding: max(22px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) max(22px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+  overflow: auto;
+  background:
+    radial-gradient(circle at 14% 8%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 34%),
+    radial-gradient(circle at 88% 92%, color-mix(in srgb, var(--warm) 10%, transparent), transparent 30%),
+    var(--page);
+}
+
+.lan-pairing-card {
+  width: min(100%, 480px);
+  padding: clamp(24px, 6vw, 42px);
+  border: 1px solid var(--line);
+  border-radius: 28px;
+  background: color-mix(in srgb, var(--surface-strong) 94%, transparent);
+  box-shadow: var(--shadow);
+}
+
+.lan-pairing-kicker {
+  display: block;
+  margin-bottom: 18px;
+  color: var(--warm);
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.18em;
+}
+
+.lan-pairing-heading {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.lan-pairing-whale {
+  display: grid;
+  width: 52px;
+  height: 52px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 50% 46% 52% 44%;
+  background: var(--chat);
+  color: var(--chat-ink);
+  font-family: "STKaiti", "KaiTi", serif;
+  font-size: 25px;
+  box-shadow: 0 10px 22px color-mix(in srgb, var(--chat) 22%, transparent);
+}
+
+.lan-pairing-card h1 {
+  margin: 0;
+  font-family: "STKaiti", "KaiTi", serif;
+  font-size: clamp(28px, 7vw, 38px);
+  line-height: 1.1;
+}
+
+.lan-pairing-card > p,
+.lan-pairing-heading p {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.75;
+}
+
+.lan-pairing-form {
+  display: grid;
+  gap: 10px;
+  margin-top: 28px;
+}
+
+.lan-pairing-form label {
+  font-size: 12px;
+  font-weight: 850;
+  letter-spacing: 0.04em;
+}
+
+.lan-pairing-form input {
+  width: 100%;
+  min-height: 52px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+  border-radius: 13px;
+  outline: 0;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  font-size: 20px;
+  letter-spacing: 0.2em;
+}
+
+.lan-pairing-form input:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.lan-pairing-help,
+.lan-pairing-error {
+  min-height: 20px;
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.lan-pairing-help {
+  color: var(--muted);
+}
+
+.lan-pairing-error {
+  color: color-mix(in srgb, var(--review-error) 82%, var(--ink));
+}
+
+.lan-pairing-card > .lan-pairing-error {
+  min-height: 0;
+  margin-top: 18px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--review-error) 22%, transparent);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--review-error) 7%, transparent);
+}
+
+.lan-pairing-submit {
+  width: 100%;
+  min-height: 48px;
+  margin-top: 4px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 13px;
+  background: var(--accent-dark);
+  color: #f7fbfc;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 850;
+  transition: transform 160ms ease, filter 160ms ease;
+}
+
+.lan-pairing-submit:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.lan-pairing-status {
+  display: grid;
+  gap: 14px;
+  justify-items: center;
+  color: var(--muted);
+}
+
+.lan-pairing-status p {
+  margin: 0;
+  font-size: 13px;
+}
+
+.lan-pairing-status .lan-pairing-whale {
+  animation: lan-pairing-breathe 1.5s ease-in-out infinite;
+}
+
+.theme-night .lan-pairing-error {
+  color: #f0a1ad;
+}
+
+.theme-manga .lan-pairing-card,
+.theme-manga .lan-pairing-form input,
+.theme-manga .lan-pairing-submit {
+  border: 2px solid var(--ink);
+  border-radius: 5px;
+  box-shadow: 4px 4px 0 var(--ink);
+}
+
+.theme-manga .lan-pairing-whale {
+  border: 2px solid var(--ink);
+  border-radius: 44% 56% 48% 52%;
+  box-shadow: 3px 3px 0 var(--ink);
+}
+
+@media (max-width: 520px) {
+  .lan-pairing-screen {
+    align-items: center;
+    padding-inline: max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right));
+  }
+
+  .lan-pairing-card {
+    padding: 24px 20px;
+    border-radius: 22px;
+  }
+
+  .lan-pairing-heading {
+    gap: 12px;
+  }
+
+  .lan-pairing-whale {
+    width: 46px;
+    height: 46px;
+    font-size: 22px;
+  }
+
+  .lan-pairing-card h1 {
+    font-size: 28px;
+  }
+
+  .lan-pairing-form input {
+    min-height: 54px;
+    font-size: 22px;
+  }
+
+  .lan-pairing-submit {
+    min-height: 48px;
+  }
+}
+
+@keyframes lan-pairing-breathe {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+
+  50% {
+    transform: translateY(-3px) scale(1.03);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lan-pairing-status .lan-pairing-whale {
+    animation: none;
+  }
+}

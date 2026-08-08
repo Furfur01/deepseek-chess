@@ -42,11 +42,22 @@ import {
   type ReplayAnalysisReport,
   type ReplayDiscussionMessage,
   type ReplayFrameContext,
+  type ReplayPowerProfile,
+  type ReplayVariationHint,
+  type ReplayVariationPosition,
   type ReplayVerifiedMove,
   type RoundReplyInput,
 } from "./types.ts";
 import { validatePikafishConfig } from "./pikafish-config.ts";
-import { ReplayAnalysisManager } from "./replay-analysis.ts";
+import {
+  ReplayAnalysisManager,
+  ReplayAnalysisManagerError,
+} from "./replay-analysis.ts";
+import {
+  MAX_REPLAY_VARIATION_PLIES,
+  ReplayVariationError,
+  ReplayVariationManager,
+} from "./replay-variation.ts";
 import {
   normalizeProviderBaseUrl,
   OpenAICompatibleModelCatalog,
@@ -386,6 +397,7 @@ export class CompanionService {
   private readonly evaluator?: PositionEvaluatorPort;
   private readonly pikafishGuide?: PikafishGuidePort;
   private readonly replayAnalyses: ReplayAnalysisManager;
+  private readonly replayVariations: ReplayVariationManager;
   private readonly credentialStore: ProviderCredentialStorePort;
   private readonly modelCatalog: ProviderModelCatalogPort;
   private readonly events: GameEventBus;
@@ -399,6 +411,7 @@ export class CompanionService {
     provider: CompanionProviderPort;
     evaluator?: PositionEvaluatorPort;
     pikafishGuide?: PikafishGuidePort;
+    replayPikafishGuide?: PikafishGuidePort;
     credentialStore?: ProviderCredentialStorePort;
     modelCatalog?: ProviderModelCatalogPort;
     events: GameEventBus;
@@ -409,10 +422,16 @@ export class CompanionService {
     this.provider = input.provider;
     this.evaluator = input.evaluator;
     this.pikafishGuide = input.pikafishGuide;
+    const replayGuide = input.replayPikafishGuide ?? input.pikafishGuide;
     this.replayAnalyses = new ReplayAnalysisManager({
       database: input.database,
       core: input.core,
-      guide: input.pikafishGuide,
+      guide: replayGuide,
+    });
+    this.replayVariations = new ReplayVariationManager({
+      database: input.database,
+      core: input.core,
+      guide: replayGuide,
     });
     const configuredBaseUrl = input.database.getProviderConfig().baseUrl;
     this.credentialStore =
@@ -973,7 +992,14 @@ export class CompanionService {
     this.requireGame(gameId);
     try {
       return this.replayAnalyses.start(gameId, force);
-    } catch {
+    } catch (error) {
+      if (error instanceof ReplayAnalysisManagerError) {
+        throw new ServiceError(
+          error.code === "REPLAY_ANALYSIS_CLOSED" ? 503 : 409,
+          error.code,
+          error.message,
+        );
+      }
       throw new ServiceError(
         409,
         "REPLAY_ANALYSIS_MAINLINE_INVALID",
@@ -993,6 +1019,67 @@ export class CompanionService {
       );
     }
     return report;
+  }
+
+  cancelReplayAnalysis(
+    gameId: string,
+    analysisId: unknown,
+  ): { gameId: string; analysisId: string; cancelled: boolean } {
+    this.requireGame(gameId);
+    if (
+      typeof analysisId !== "string" ||
+      !analysisId.trim() ||
+      analysisId.length > 128
+    ) {
+      throw new ServiceError(
+        400,
+        "INVALID_REPLAY_ANALYSIS_ID",
+        "analysisId must be a non-empty string",
+      );
+    }
+    return this.replayAnalyses.cancel(gameId, analysisId.trim());
+  }
+
+  replayVariationPosition(input: {
+    gameId: string;
+    rootFrameIndex: unknown;
+    expectedBoardVersion: unknown;
+    moves: unknown;
+  }): ReplayVariationPosition {
+    const normalized = this.normalizeReplayVariationInput(input);
+    try {
+      return this.replayVariations.position(normalized);
+    } catch (error) {
+      if (error instanceof ReplayVariationError) {
+        throw new ServiceError(error.statusCode, error.code, error.message);
+      }
+      throw error;
+    }
+  }
+
+  async replayVariationHint(input: {
+    gameId: string;
+    rootFrameIndex: unknown;
+    expectedBoardVersion: unknown;
+    moves: unknown;
+    powerProfile?: unknown;
+    signal?: AbortSignal;
+  }): Promise<ReplayVariationHint> {
+    const normalized = this.normalizeReplayVariationInput(input);
+    const powerProfile: ReplayPowerProfile =
+      input.powerProfile === undefined ? "max" : this.replayPowerProfile(input.powerProfile);
+    try {
+      return await this.replayVariations.hint({
+        ...normalized,
+        powerProfile,
+        signal: input.signal,
+      });
+    } catch (error) {
+      if (error instanceof ReplayVariationError) {
+        throw new ServiceError(error.statusCode, error.code, error.message);
+      }
+      throw error;
+    }
   }
 
   verifiedReplayAnalysisFrame(
@@ -1029,7 +1116,10 @@ export class CompanionService {
   }
 
   async closeReplayAnalyses(): Promise<void> {
-    await this.replayAnalyses.close();
+    await Promise.all([
+      this.replayAnalyses.close(),
+      this.replayVariations.close(),
+    ]);
   }
 
   async replayChat(input: {
@@ -1784,7 +1874,7 @@ export class CompanionService {
     return stored;
   }
 
-  setPikafishConfig(value: unknown): PikafishConfig {
+  async setPikafishConfig(value: unknown): Promise<PikafishConfig> {
     let config: PikafishConfig;
     try {
       config = validatePikafishConfig(value);
@@ -1793,6 +1883,10 @@ export class CompanionService {
         error instanceof Error ? error.message : "INVALID_PIKAFISH_CONFIG";
       throw new ServiceError(400, code, "Pikafish settings are invalid");
     }
+    await Promise.all([
+      this.replayAnalyses.invalidateAll(),
+      this.replayVariations.invalidateAll(),
+    ]);
     const stored = this.database.setPikafishConfig(config);
     this.events.publish({
       type: "settings.changed",
@@ -1804,7 +1898,10 @@ export class CompanionService {
   }
 
   async clearAllData(): Promise<void> {
-    await this.replayAnalyses.invalidateAll();
+    await Promise.all([
+      this.replayAnalyses.invalidateAll(),
+      this.replayVariations.invalidateAll(),
+    ]);
     this.database.clearAllData();
     await this.credentialStore.clear();
     this.events.publish({
@@ -2087,6 +2184,77 @@ export class CompanionService {
         round.companionEvent = toGameEvent(updated);
       }
     }
+  }
+
+  private normalizeReplayVariationInput(input: {
+    gameId: string;
+    rootFrameIndex: unknown;
+    expectedBoardVersion: unknown;
+    moves: unknown;
+  }): {
+    gameId: string;
+    rootFrameIndex: number;
+    expectedBoardVersion: number;
+    moves: string[];
+  } {
+    if (!Number.isInteger(input.rootFrameIndex)) {
+      throw new ServiceError(
+        400,
+        "INVALID_REPLAY_VARIATION_ROOT",
+        "rootFrameIndex must be an integer",
+      );
+    }
+    if (!Number.isInteger(input.expectedBoardVersion)) {
+      throw new ServiceError(
+        400,
+        "INVALID_BOARD_VERSION",
+        "expectedBoardVersion must be an integer",
+      );
+    }
+    if (!Array.isArray(input.moves)) {
+      throw new ServiceError(
+        400,
+        "INVALID_REPLAY_VARIATION_MOVES",
+        "moves must be an array of ICCS moves",
+      );
+    }
+    if (input.moves.length > MAX_REPLAY_VARIATION_PLIES) {
+      throw new ServiceError(
+        400,
+        "REPLAY_VARIATION_TOO_LONG",
+        `A replay variation may contain at most ${MAX_REPLAY_VARIATION_PLIES} moves`,
+      );
+    }
+    const moves = input.moves.map((candidate, index) => {
+      if (
+        typeof candidate !== "string" ||
+        !/^[a-i][0-9][a-i][0-9]$/iu.test(candidate.trim())
+      ) {
+        throw new ServiceError(
+          400,
+          "INVALID_REPLAY_VARIATION_MOVE",
+          `moves[${index}] must use ICCS, for example h2e2`,
+        );
+      }
+      return candidate.trim().toLowerCase();
+    });
+    return {
+      gameId: input.gameId,
+      rootFrameIndex: input.rootFrameIndex as number,
+      expectedBoardVersion: input.expectedBoardVersion as number,
+      moves,
+    };
+  }
+
+  private replayPowerProfile(value: unknown): ReplayPowerProfile {
+    if (value !== "max" && value !== "normal") {
+      throw new ServiceError(
+        400,
+        "INVALID_REPLAY_POWER_PROFILE",
+        "powerProfile must be max or normal",
+      );
+    }
+    return value;
   }
 
   private requireGame(id: string): PersistedGame {

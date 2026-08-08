@@ -463,6 +463,60 @@ export interface ReplayAnalysisPosition {
   lines: ReplayAnalysisLine[];
 }
 
+export type ReplayPowerProfile = "normal" | "max";
+
+/** A move on an ephemeral replay branch. It is never assigned a database id/version. */
+export interface ReplayVariationMove {
+  branchPly: number;
+  side: Color;
+  iccs: string;
+  notation: string;
+  beforeFen: string;
+  afterFen: string;
+  phase: GamePhase;
+  tags: string[];
+}
+
+export interface ReplayVariationPosition {
+  gameId: string;
+  rootFrameIndex: number;
+  mainlineBoardVersion: number;
+  positionKey: string;
+  rootFen: string;
+  fen: string;
+  turn: Color;
+  phase: GamePhase;
+  status: CoreStatus;
+  legalMoves: string[];
+  moves: ReplayVariationMove[];
+}
+
+export type ReplayVariationHintState =
+  | "complete"
+  | "terminal"
+  | "degraded";
+
+export interface ReplayVariationHint {
+  gameId: string;
+  rootFrameIndex: number;
+  mainlineBoardVersion: number;
+  positionKey: string;
+  fen: string;
+  turn: Color;
+  powerProfile: ReplayPowerProfile;
+  threadsUsed: number;
+  threadsAvailable: number;
+  state: ReplayVariationHintState;
+  depth: number | null;
+  seldepth?: number;
+  nodes?: number;
+  timeMs?: number;
+  score: ReplayAnalysisScore | null;
+  wdl: ReplayAnalysisWdl | null;
+  lines: ReplayAnalysisLine[];
+  reason?: "PIKAFISH_DISABLED" | "PIKAFISH_UNAVAILABLE";
+}
+
 export interface ReplayAnalyzedMove {
   frameIndex: number;
   iccs: string;
@@ -501,6 +555,9 @@ export interface ReplayAnalysisReport {
   analysisId: string;
   revision: number;
   boardVersion: number;
+  powerProfile: "max";
+  threadsUsed: number;
+  threadsAvailable: number;
   state: ReplayAnalysisState;
   analyzedFrames: number;
   totalFrames: number;
@@ -512,6 +569,7 @@ export interface ReplayAnalysisReport {
     | "PIKAFISH_UNAVAILABLE"
     | "ANALYSIS_ERROR"
     | "MAINLINE_CHANGED"
+    | "CANCELLED"
     | "SHUTDOWN";
 }
 

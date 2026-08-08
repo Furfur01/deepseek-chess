@@ -28,6 +28,7 @@ type BoardProps = {
   lastMove?: string;
   motionPosition?: BoardMotionPosition;
   reviewHint?: BoardReviewHint | null;
+  interactiveSide?: "red" | "black" | null;
   disabled?: boolean;
   mode?: "play" | "replay";
   replayLabel?: string;
@@ -114,6 +115,14 @@ function pointStyle(square: string) {
   };
 }
 
+export function canSelectBoardPiece(
+  pieceSide: "red" | "black" | undefined,
+  turn: "red" | "black",
+  interactiveSide: "red" | "black" | null,
+) {
+  return pieceSide !== undefined && pieceSide === turn && pieceSide === interactiveSide;
+}
+
 function BoardLines() {
   const horizontal = Array.from({ length: 10 }, (_, index) => (
     <line key={`h-${index}`} x1="50" y1={50 + index * 100} x2="850" y2={50 + index * 100} />
@@ -151,6 +160,7 @@ export function Board({
   lastMove,
   motionPosition,
   reviewHint,
+  interactiveSide,
   disabled,
   mode = "play",
   replayLabel,
@@ -325,6 +335,11 @@ export function Board({
   useEffect(() => setSelected(null), [fen, disabled, mode, motionBusy]);
 
   const interactionBlocked = Boolean(disabled || motionBusy);
+  const movableSide = interactiveSide === undefined
+    ? mode === "play"
+      ? "red"
+      : null
+    : interactiveSide;
   const hiddenMotionSquares = activeMotion
     ? new Set([activeMotion.step.from, activeMotion.step.to])
     : new Set<string>();
@@ -340,7 +355,7 @@ export function Board({
     const piece = pieceBySquare.get(square);
 
     if (!selected) {
-      if (piece?.side === turn && turn === "red") setSelected(square);
+      if (canSelectBoardPiece(piece?.side, turn, movableSide)) setSelected(square);
       return;
     }
 
@@ -349,7 +364,7 @@ export function Board({
       return;
     }
 
-    if (piece?.side === "red") {
+    if (piece?.side === movableSide) {
       setSelected(square);
       return;
     }

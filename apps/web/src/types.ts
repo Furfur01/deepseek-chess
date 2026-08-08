@@ -164,12 +164,70 @@ export type ReplayAnalysisReport = {
     "red" | "black",
     Record<ReplayMoveClassification, number>
   >;
+  powerProfile: "max";
+  threadsUsed: number;
+  threadsAvailable: number;
   reason?:
     | "PIKAFISH_DISABLED"
     | "PIKAFISH_UNAVAILABLE"
     | "ANALYSIS_ERROR"
     | "MAINLINE_CHANGED"
+    | "CANCELLED"
     | "SHUTDOWN";
+};
+
+export type ReplayVariationPowerProfile = "max" | "normal";
+
+export type ReplayVariationStatus = {
+  state: string;
+  winner?: "red" | "black";
+  check?: boolean;
+};
+
+export type ReplayVariationMove = {
+  branchPly: number;
+  side: "red" | "black";
+  iccs: string;
+  notation: string;
+  beforeFen: string;
+  afterFen: string;
+  phase: "opening" | "middle" | "end";
+  tags: string[];
+};
+
+export type ReplayVariationPosition = {
+  gameId: string;
+  rootFrameIndex: number;
+  mainlineBoardVersion: number;
+  positionKey: string;
+  rootFen: string;
+  fen: string;
+  turn: "red" | "black";
+  phase: "opening" | "middle" | "end";
+  status: ReplayVariationStatus;
+  legalMoves: string[];
+  moves: ReplayVariationMove[];
+};
+
+export type ReplayVariationHint = {
+  gameId: string;
+  rootFrameIndex: number;
+  mainlineBoardVersion: number;
+  positionKey: string;
+  fen: string;
+  turn: "red" | "black";
+  powerProfile: ReplayVariationPowerProfile;
+  threadsUsed: number;
+  threadsAvailable: number;
+  state: "complete" | "terminal" | "degraded";
+  depth: number | null;
+  seldepth?: number;
+  nodes?: number;
+  timeMs?: number;
+  score: ReplayAnalysisScore | null;
+  wdl: ReplayAnalysisWdl | null;
+  lines: ReplayAnalysisLine[];
+  reason?: "PIKAFISH_DISABLED" | "PIKAFISH_UNAVAILABLE";
 };
 
 export type GameSnapshot = {

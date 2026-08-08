@@ -2,15 +2,61 @@
 
 一个本地优先的中国象棋陪伴式对手：DS 娘会根据棋局走势、最近对话和连续情绪状态回应，并通过“有限注意力”而不是最强引擎模拟休闲玩家。
 
-## 本地启动
+## 跨平台源码启动
 
-需要 Node.js 24。
+需要 Node.js 24 或更高版本，不需要 Electron、APK 或平台安装包。启动脚本会直接运行 TypeScript 服务端，并从源码构建 Web/PWA 静态资源；首次运行只需安装 npm 依赖。
 
-### 日常使用
+### Windows
 
-1. 首次运行执行 `npm.cmd install`。
-2. 执行 `npm.cmd start`。它会构建 PWA，并由本地服务统一托管。
-3. 打开 `http://127.0.0.1:8787`，在右上角“设置”中输入接口地址和 API Key。也可以提前在已被 Git 忽略的 `.env.local` 中填写 `OPENAI_API_KEY`。
+```powershell
+.\scripts\start-windows.cmd -Install
+```
+
+`.cmd` 包装会用 `-ExecutionPolicy Bypass` 仅启动仓库内的 PowerShell 脚本，避免系统默认策略拦截；参数直接透传。以后可以省略 `-Install`，也可以直接运行 `.\scripts\start-windows.ps1` 或跨平台入口 `npm start`。缺依赖时会询问是否执行 `npm install`。默认只监听 `127.0.0.1:8787`，不会暴露给局域网。
+
+### macOS / Linux
+
+```sh
+sh scripts/start-unix.sh --install
+```
+
+macOS 也可先执行 `chmod +x scripts/start-macos.command`，以后在终端运行或双击 `scripts/start-macos.command`；它只会转交给同一个 Unix 启动脚本。以后可以省略 `--install`。脚本会检查 Node 主版本、npm 和依赖完整性。端口可用 `--port 9000` 修改；本机模式的 `--host` 只接受回环地址。已有 `apps/web/dist` 时可用 `--skip-build` 跳过重复构建。
+
+打开脚本输出的 `http://127.0.0.1:8787/`，在右上角“设置”中输入接口地址和 API Key。也可以提前在已被 Git 忽略的 `.env.local` 中填写 `OPENAI_API_KEY`。
+
+### 安卓访问与 PWA 安装
+
+安卓有两条不同路线：
+
+1. **电脑提供局域网服务（适合直接浏览）**
+
+   Windows：
+
+   ```powershell
+   .\scripts\start-windows.cmd -Mode lan -Install
+   ```
+
+   macOS / Linux：
+
+   ```sh
+   sh scripts/start-unix.sh --mode lan --install
+   ```
+
+   脚本只在显式选择 `lan` 时监听 `0.0.0.0`，并列出手机可打开的本机局域网地址。每次启动会生成高熵配对码，只在主机终端显示一次；手机必须在配对页手动输入，服务端才会签发 `HttpOnly + SameSite=Strict` 会话。配对前只能读取静态页面、健康状态和配对接口，其余 API 与 WebSocket 均会拒绝；跨来源请求也会拒绝。配对码不会进入 URL、查询参数或服务日志。
+
+   局域网 HTTP 仍未加密，只应在可信私人网络使用，不要做公网映射。普通局域网 IP 上的 HTTP 通常不属于浏览器安全上下文，因此页面可以使用，但 Service Worker 和“安装 PWA”不保证可用。模型密钥建议预先写在电脑的 `.env.local`，不要通过局域网明文 HTTP 页面录入密钥。如需可靠安装，应使用可信 HTTPS 反向代理。安卓在这条路线中只是浏览器客户端，不需要、也不承诺运行安卓原生 Node 或 Pikafish。
+
+2. **安卓 Termux 本机运行（可选实验路线，优先用于安装 PWA）**
+
+   在 Termux 中安装 Node.js 24+ 和 Git、取得本仓库源码后运行：
+
+   ```sh
+   sh scripts/start-android-termux.sh --install
+   ```
+
+   此路线只监听安卓设备自己的 `127.0.0.1`；在同一台设备浏览器打开输出地址。浏览器把 localhost 视为安全上下文，因此更适合注册 Service Worker 和安装 PWA。这不是 APK 或原生应用承诺，能否运行取决于 Termux 当前提供的 Node.js 24+。Termux 中没有原生 Pikafish 也不影响启动，会自动使用内置棋手；如自行准备了兼容的安卓可执行文件，可通过 `PIKAFISH_PATH` 和 `PIKAFISH_CWD` 指定。
+
+直接绕过脚本启动服务时，任何非回环 `HOST` 都必须同时设置 `DS_COMPANION_ALLOW_LAN=true` 和 24 字符以上的随机 `DS_LAN_TOKEN`，否则服务会拒绝启动。这是为了避免 `.env.local` 或部署环境误把个人数据暴露到网络。
 
 默认提供商是 DeepSeek 官方地址和 `deepseek-v4-flash` 模型。
 
@@ -41,7 +87,7 @@ Pikafish 只负责在 DS 落子前给出多条可靠变化，不会把 `bestmove
 
 设置页可以调整 CPU 线程、Hash 内存、每步思考时间、MultiPV 候选数和指导长度。候选路线至少为 2 条，避免把唯一 `bestmove` 变成强制指令。指导长度按“半回合”计算；例如 6 表示向前参考双方合计 6 步。Pikafish 不存在、启动失败或超时时会自动退回内置棋手，棋局仍可继续。
 
-本机默认查找 `engines/pikafish/Windows/pikafish-avx2.exe`，工作目录为 `engines/pikafish/`，其中应同时存在 `pikafish.nnue`。也可以仅在服务端通过 `.env.local` 设置 `PIKAFISH_PATH` 和 `PIKAFISH_CWD`。整个 `engines/` 目录已写入 `.gitignore`，可执行文件和 NNUE 权重不会上传到 GitHub。
+Pikafish 会按当前平台寻找可选的本地引擎：Windows 兼容 `engines/pikafish/Windows/pikafish-avx2.exe`，macOS、Linux、Android 分别可放在 `engines/pikafish/macOS/pikafish`、`engines/pikafish/Linux/pikafish`、`engines/pikafish/Android/pikafish`；未找到打包目录时会尝试 PATH 中的 `pikafish`（Windows 为 `pikafish.exe`）。工作目录默认是 `engines/pikafish/`，其中应存在对应的 `pikafish.nnue`。也可以仅在服务端通过 `.env.local` 设置 `PIKAFISH_PATH` 和 `PIKAFISH_CWD`。找不到或无法执行引擎时会安全降级，不会阻塞棋局。整个 `engines/` 目录已写入 `.gitignore`，可执行文件和 NNUE 权重不会上传到 GitHub。
 
 个人使用可从 [Pikafish 官方 Release](https://github.com/official-pikafish/Pikafish/releases) 下载。Pikafish 源码为 GPL-3.0；官方 NNUE 权重另有许可说明。若将来分发安装包或商业化，应同时复核源码和权重的再分发条件。
 

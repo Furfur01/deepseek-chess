@@ -5,6 +5,7 @@ import {
   ReplayAnalysisWorkbench,
   type ReplayAnalysisView,
 } from "../src/components/ReplayAnalysisWorkbench";
+import { replayAnalysisCancellationMatches } from "../src/components/ReplayAnalysisPanel";
 import {
   buildAnalysisChartPoints,
   analysisClassificationSymbol,
@@ -78,6 +79,34 @@ const view: ReplayAnalysisView = {
 };
 
 describe("professional replay analysis helpers", () => {
+  test("only cancels the analysis bound to the exact replay session identity", () => {
+    const identity = {
+      gameId: "game-a",
+      boardVersion: 9,
+      analysisId: "analysis-old",
+    };
+
+    expect(replayAnalysisCancellationMatches(identity, {
+      gameId: "game-a",
+      boardVersion: 9,
+    })).toBe(true);
+    expect(replayAnalysisCancellationMatches(identity, {
+      gameId: "game-b",
+      boardVersion: 9,
+    })).toBe(false);
+    expect(replayAnalysisCancellationMatches(identity, {
+      gameId: "game-a",
+      boardVersion: 10,
+    })).toBe(false);
+    expect(replayAnalysisCancellationMatches({ ...identity, analysisId: "" }, {
+      gameId: "game-a",
+      boardVersion: 9,
+    })).toBe(false);
+    expect(replayAnalysisCancellationMatches(null, {
+      gameId: "game-a",
+      boardVersion: 9,
+    })).toBe(false);
+  });
   test("formats red/black scores without leaking engine internals", () => {
     expect(formatAnalysisScore(125)).toBe("红方 +1.25");
     expect(formatAnalysisScore(-80)).toBe("黑方 +0.80");
@@ -127,6 +156,9 @@ describe("professional replay analysis helpers", () => {
       analysisId: "analysis-a",
       revision: 3,
       boardVersion: 9,
+      powerProfile: "max",
+      threadsUsed: 16,
+      threadsAvailable: 16,
       state: "running",
       analyzedFrames: 2,
       totalFrames: 4,
@@ -206,6 +238,11 @@ describe("professional replay analysis helpers", () => {
       boardVersion: 10,
     })).toBe(false);
     expect(normalized.totalFrames).toBe(4);
+    expect(normalized).toMatchObject({
+      powerProfile: "max",
+      threadsUsed: 16,
+      threadsAvailable: 16,
+    });
     expect(normalized.positions[0]?.candidates[0]?.move).toBe("h2e2");
 
     const degraded = replayAnalysisToView({
@@ -255,6 +292,9 @@ describe("professional replay analysis helpers", () => {
       analysisId: "analysis-a",
       revision: 1,
       boardVersion: 9,
+      powerProfile: "max",
+      threadsUsed: 16,
+      threadsAvailable: 16,
       state: "degraded",
       analyzedFrames: 0,
       totalFrames: 1,

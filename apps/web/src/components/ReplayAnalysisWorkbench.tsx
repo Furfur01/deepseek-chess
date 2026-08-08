@@ -56,6 +56,9 @@ export type ReplayAnalysisView = {
   moves: AnalysisMoveView[];
   red: AnalysisSideStats;
   black: AnalysisSideStats;
+  powerProfile?: "max";
+  threadsUsed?: number;
+  threadsAvailable?: number;
 };
 
 const EMPTY_STATS: AnalysisSideStats = {
@@ -281,7 +284,12 @@ export function ReplayAnalysisWorkbench({
         <div className="analysis-heading">
           <span>PIKAFISH REVIEW</span>
           <strong>局势分析</strong>
-          <small>{stateCopy(view, loading, error)}</small>
+          <small>
+            {stateCopy(view, loading, error)}
+            {view?.threadsUsed && view?.threadsAvailable
+              ? ` · 满线程 ${view.threadsUsed}/${view.threadsAvailable}`
+              : ""}
+          </small>
         </div>
         <AdvantageMeter
           scoreCp={currentScore}

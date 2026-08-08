@@ -18,6 +18,9 @@ import type {
   ReplayChatReply,
   ReplayAnalysisReport,
   ReplayDiscussionTurn,
+  ReplayVariationHint,
+  ReplayVariationPosition,
+  ReplayVariationPowerProfile,
   ServerEvent,
   TimelineMessage,
 } from "./types";
@@ -30,6 +33,11 @@ import {
 } from "./chat-stream";
 
 const jsonHeaders = { "content-type": "application/json" };
+
+export type LanAccessStatus = {
+  required: boolean;
+  paired: boolean;
+};
 
 type RawGame = {
   id: string;
@@ -144,10 +152,11 @@ async function responseError(response: Response) {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const hasBody = init?.body !== undefined && init.body !== null;
   const response = await fetch(path, {
     ...init,
     headers: {
-      ...jsonHeaders,
+      ...(hasBody ? jsonHeaders : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -169,6 +178,55 @@ export class ApiError extends Error {
     super(message);
     this.name = "ApiError";
   }
+}
+
+function isLanAccessStatus(value: unknown): value is LanAccessStatus {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const status = value as Partial<LanAccessStatus>;
+  return typeof status.required === "boolean" && typeof status.paired === "boolean";
+}
+
+function safeLanAccessError(response: Response) {
+  if (response.status === 400) {
+    return new ApiError(400, "配对请求无效，请重新输入。", "INVALID_LAN_PAIRING_REQUEST");
+  }
+  if (response.status === 401 || response.status === 403) {
+    return new ApiError(401, "配对码不正确或已经失效，请查看主机终端。", "LAN_PAIRING_FAILED");
+  }
+  if (response.status === 429) {
+    return new ApiError(429, "尝试次数太多，请稍等片刻再试。", "LAN_PAIRING_RATE_LIMITED");
+  }
+  return new ApiError(response.status, "主机暂时无法完成配对，请稍后重试。", "LAN_PAIRING_UNAVAILABLE");
+}
+
+async function readLanAccessStatus(response: Response) {
+  if (!response.ok) throw safeLanAccessError(response);
+  const value = (await response.json().catch(() => null)) as unknown;
+  if (!isLanAccessStatus(value)) {
+    throw new ApiError(502, "主机返回了无法识别的配对状态，请重试。", "INVALID_LAN_PAIRING_RESPONSE");
+  }
+  return value;
+}
+
+async function getLanAccessStatus(signal?: AbortSignal) {
+  const response = await fetch("/api/lan/status", {
+    signal,
+    cache: "no-store",
+    credentials: "include",
+  });
+  return readLanAccessStatus(response);
+}
+
+async function pairLanDevice(token: string, signal?: AbortSignal) {
+  const response = await fetch("/api/lan/pair", {
+    method: "POST",
+    signal,
+    cache: "no-store",
+    credentials: "include",
+    headers: jsonHeaders,
+    body: JSON.stringify({ token }),
+  });
+  return readLanAccessStatus(response);
 }
 
 function normalizeExpression(value: string | null | undefined): Expression {
@@ -588,6 +646,10 @@ async function legacyReplayChat(
 }
 
 export const api = {
+  lanStatus: getLanAccessStatus,
+
+  pairLan: pairLanDevice,
+
   health: () =>
     request<{ ok: boolean; apiKeyConfigured: boolean }>("/health"),
 
@@ -775,6 +837,54 @@ export const api = {
       cache: "no-store",
       body: JSON.stringify(options.force ? { force: true } : {}),
     }),
+
+  cancelReplayAnalysis: (gameId: string, analysisId: string) =>
+    request<{ gameId: string; analysisId: string; cancelled: true }>(
+      `/api/games/${gameId}/replay/analysis/${analysisId}`,
+      {
+        method: "DELETE",
+        cache: "no-store",
+      },
+    ),
+
+  replayVariationPosition: (
+    gameId: string,
+    input: {
+      rootFrameIndex: number;
+      expectedBoardVersion: number;
+      moves: string[];
+    },
+    signal?: AbortSignal,
+  ) =>
+    request<ReplayVariationPosition>(
+      `/api/games/${gameId}/replay/variation/position`,
+      {
+        method: "POST",
+        signal,
+        cache: "no-store",
+        body: JSON.stringify(input),
+      },
+    ),
+
+  replayVariationHint: (
+    gameId: string,
+    input: {
+      rootFrameIndex: number;
+      expectedBoardVersion: number;
+      moves: string[];
+      powerProfile: ReplayVariationPowerProfile;
+    },
+    signal?: AbortSignal,
+  ) =>
+    request<ReplayVariationHint>(
+      `/api/games/${gameId}/replay/variation/hint`,
+      {
+        method: "POST",
+        signal,
+        cache: "no-store",
+        body: JSON.stringify(input),
+      },
+    ),
 
   memories: async () => {
     const result = await request<{ memories: RawMemory[] }>("/api/memories");

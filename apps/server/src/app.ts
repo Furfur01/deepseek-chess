@@ -1,6 +1,7 @@
 import fastifyStatic from "@fastify/static";
 import websocket from "@fastify/websocket";
 import Fastify, {
+  LogController,
   type FastifyInstance,
   type FastifyReply,
   type FastifyRequest,
@@ -9,6 +10,7 @@ import Fastify, {
 import { CompanionDatabase } from "./database.ts";
 import { MemoryProviderCredentialStore } from "./credentials.ts";
 import { GameEventBus } from "./event-bus.ts";
+import { LanAccessController } from "./lan-auth.ts";
 import {
   DEFAULT_PROVIDER_CONFIG,
   type CompanionProviderPort,
@@ -61,6 +63,18 @@ function gameIdParam(request: FastifyRequest): string {
   return value;
 }
 
+function analysisIdParam(request: FastifyRequest): string {
+  const value = (request.params as { analysisId?: unknown }).analysisId;
+  if (typeof value !== "string" || !value) {
+    throw new ServiceError(
+      400,
+      "INVALID_REPLAY_ANALYSIS_ID",
+      "An analysis id is required",
+    );
+  }
+  return value;
+}
+
 function optionalExpectedVersion(body: Record<string, unknown>): number | undefined {
   if (body.expectedBoardVersion === undefined) return undefined;
   if (!Number.isInteger(body.expectedBoardVersion)) {
@@ -79,6 +93,33 @@ function sendCreated(reply: FastifyReply, value: unknown): unknown {
 
 function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
+}
+
+function requestHasSameOrigin(request: FastifyRequest): boolean {
+  const origin = request.headers.origin;
+  if (origin === undefined) return true;
+  const host = request.headers.host;
+  if (!host) return false;
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.host.toLowerCase() === host.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
+function requestUsesHttps(request: FastifyRequest): boolean {
+  if (request.protocol === "https") return true;
+  const origin = request.headers.origin;
+  if (!origin) return false;
+  try {
+    return new URL(origin).protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 function encodeSse(event: string, data: unknown): string {
@@ -214,12 +255,15 @@ export interface AppDependencies {
   provider?: CompanionProviderPort;
   evaluator?: PositionEvaluatorPort;
   pikafishGuide?: PikafishGuidePort;
+  replayPikafishGuide?: PikafishGuidePort;
   credentialStore?: ProviderCredentialStorePort;
   modelCatalog?: ProviderModelCatalogPort;
   events?: GameEventBus;
   logger?: boolean;
   considerateMode?: boolean;
   staticRoot?: string;
+  /** Enables cookie pairing for all private API and WebSocket routes. */
+  lanAccessToken?: string;
 }
 
 export interface CompanionApp {
@@ -231,7 +275,17 @@ export interface CompanionApp {
 export async function createApp(
   dependencies: AppDependencies,
 ): Promise<CompanionApp> {
-  const app = Fastify({ logger: dependencies.logger ?? false });
+  const app = Fastify({
+    logger: dependencies.logger ?? false,
+    // Pairing secrets belong in request bodies. In LAN mode, also suppress
+    // automatic access logs so even a malformed query cannot persist a token.
+    logController: new LogController({
+      disableRequestLogging: dependencies.lanAccessToken !== undefined,
+    }),
+  });
+  const lanAccess = dependencies.lanAccessToken
+    ? new LanAccessController(dependencies.lanAccessToken)
+    : null;
   const events = dependencies.events ?? new GameEventBus();
   const configuredBaseUrl = dependencies.database.getProviderConfig().baseUrl;
   const credentialStore =
@@ -256,6 +310,7 @@ export async function createApp(
     provider,
     evaluator: dependencies.evaluator,
     pikafishGuide: dependencies.pikafishGuide,
+    replayPikafishGuide: dependencies.replayPikafishGuide,
     credentialStore,
     modelCatalog,
     events,
@@ -265,10 +320,54 @@ export async function createApp(
 
   await app.register(websocket);
 
+  app.addHook("onSend", async (_request, reply, payload) => {
+    reply.header("x-content-type-options", "nosniff");
+    reply.header("referrer-policy", "no-referrer");
+    reply.header("x-frame-options", "DENY");
+    return payload;
+  });
+
+  const publicLanPaths = new Set(["/api/lan/status", "/api/lan/pair"]);
+  app.addHook("onRequest", async (request, reply) => {
+    if (!lanAccess) return;
+    const path = request.url.split("?", 1)[0] ?? request.url;
+    const privateRoute = path === "/ws" || path.startsWith("/api/");
+    if (!privateRoute) return;
+    if (!requestHasSameOrigin(request)) {
+      return reply.code(403).send({
+        error: {
+          code: "LAN_ORIGIN_FORBIDDEN",
+          message: "Cross-origin access to the local service is not allowed",
+        },
+      });
+    }
+    if (publicLanPaths.has(path)) return;
+    if (lanAccess.isPaired(request.headers.cookie)) return;
+    return reply.code(401).send({
+      error: {
+        code: "LAN_AUTH_REQUIRED",
+        message: "This device must be paired before using the local service",
+      },
+    });
+  });
+
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof ServiceError) {
       return reply.code(error.statusCode).send({
         error: { code: error.code, message: error.message },
+      });
+    }
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "FST_ERR_CTP_EMPTY_JSON_BODY"
+    ) {
+      return reply.code(400).send({
+        error: {
+          code: "INVALID_BODY",
+          message: "JSON request body cannot be empty",
+        },
       });
     }
     app.log.error(error);
@@ -287,6 +386,57 @@ export async function createApp(
     apiKeyUsableForCurrentBaseUrl:
       service.providerCredentialStatus().usableForCurrentBaseUrl,
   }));
+
+  app.get("/api/lan/status", async (request) => ({
+    required: lanAccess !== null,
+    paired: lanAccess?.isPaired(request.headers.cookie) ?? true,
+  }));
+
+  app.post("/api/lan/pair", async (request, reply) => {
+    if (!lanAccess) return { required: false, paired: true };
+    if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
+      return reply.code(400).send({
+        error: {
+          code: "INVALID_LAN_PAIRING_REQUEST",
+          message: "Pairing requires a JSON object containing a token",
+        },
+      });
+    }
+    const token = (request.body as { token?: unknown }).token;
+    if (typeof token !== "string" || token.length > 256) {
+      return reply.code(400).send({
+        error: {
+          code: "INVALID_LAN_PAIRING_REQUEST",
+          message: "Pairing requires a string token",
+        },
+      });
+    }
+    const result = lanAccess.pair(token, request.ip);
+    if (result === "rate-limited") {
+      return reply.code(429).send({
+        error: {
+          code: "LAN_PAIRING_RATE_LIMITED",
+          message: "Too many pairing attempts; wait before trying again",
+        },
+      });
+    }
+    if (result === "failed") {
+      return reply.code(401).send({
+        error: {
+          code: "LAN_PAIRING_FAILED",
+          message: "The pairing code is incorrect",
+        },
+      });
+    }
+    reply.header("set-cookie", lanAccess.sessionCookie(requestUsesHttps(request)));
+    return { required: true, paired: true };
+  });
+
+  app.delete("/api/lan/session", async (request, reply) => {
+    if (!lanAccess) return reply.code(204).send();
+    reply.header("set-cookie", lanAccess.clearCookie(requestUsesHttps(request)));
+    return reply.code(204).send();
+  });
 
   app.get("/ws", { websocket: true }, (socket, request) => {
     let selectedGameId = (request.query as { gameId?: string }).gameId;
@@ -496,6 +646,87 @@ export async function createApp(
 
   app.get("/api/games/:gameId/replay/analysis", async (request) =>
     service.replayAnalysisReport(gameIdParam(request)),
+  );
+
+  app.delete(
+    "/api/games/:gameId/replay/analysis/:analysisId",
+    async (request) =>
+      service.cancelReplayAnalysis(
+        gameIdParam(request),
+        analysisIdParam(request),
+      ),
+  );
+
+  app.post(
+    "/api/games/:gameId/replay/variation/position",
+    async (request) => {
+      const body = objectBody(request);
+      const allowed = new Set([
+        "rootFrameIndex",
+        "expectedBoardVersion",
+        "moves",
+      ]);
+      const unexpected = Object.keys(body).filter((key) => !allowed.has(key));
+      if (unexpected.length > 0) {
+        throw new ServiceError(
+          400,
+          unexpected.includes("fen")
+            ? "REPLAY_FEN_NOT_ACCEPTED"
+            : "INVALID_REPLAY_VARIATION_FIELD",
+          "Replay variation positions are derived by the server; do not send extra board fields",
+        );
+      }
+      return service.replayVariationPosition({
+        gameId: gameIdParam(request),
+        rootFrameIndex: body.rootFrameIndex,
+        expectedBoardVersion: body.expectedBoardVersion,
+        moves: body.moves,
+      });
+    },
+  );
+
+  app.post(
+    "/api/games/:gameId/replay/variation/hint",
+    async (request, reply) => {
+      const body = objectBody(request);
+      const allowed = new Set([
+        "rootFrameIndex",
+        "expectedBoardVersion",
+        "moves",
+        "powerProfile",
+      ]);
+      const unexpected = Object.keys(body).filter((key) => !allowed.has(key));
+      if (unexpected.length > 0) {
+        throw new ServiceError(
+          400,
+          unexpected.includes("fen")
+            ? "REPLAY_FEN_NOT_ACCEPTED"
+            : "INVALID_REPLAY_VARIATION_FIELD",
+          "Replay variation hints are derived by the server; do not send extra board fields",
+        );
+      }
+
+      const controller = new AbortController();
+      const onRequestAborted = (): void => controller.abort();
+      const onResponseClosed = (): void => {
+        if (!reply.raw.writableEnded) controller.abort();
+      };
+      request.raw.once("aborted", onRequestAborted);
+      reply.raw.once("close", onResponseClosed);
+      try {
+        return await service.replayVariationHint({
+          gameId: gameIdParam(request),
+          rootFrameIndex: body.rootFrameIndex,
+          expectedBoardVersion: body.expectedBoardVersion,
+          moves: body.moves,
+          powerProfile: body.powerProfile,
+          signal: controller.signal,
+        });
+      } finally {
+        request.raw.off("aborted", onRequestAborted);
+        reply.raw.off("close", onResponseClosed);
+      }
+    },
   );
 
   app.post("/api/games/:gameId/replay/chat", async (request) => {
