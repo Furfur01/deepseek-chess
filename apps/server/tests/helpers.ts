@@ -7,6 +7,7 @@ import type {
   CoreSelection,
   GameCorePort,
   ProviderConfig,
+  ReplayChatReplyInput,
   RoundReplyInput,
 } from "../src/types.ts";
 
@@ -102,6 +103,21 @@ export class FakeProvider implements CompanionProviderPort {
     return {
       content: `我听见了：${input.message}`,
       expression: "happy",
+      usedFallback: false,
+    };
+  }
+
+  async generateReplayChatReply(
+    input: ReplayChatReplyInput,
+    _config: ProviderConfig,
+  ): Promise<{
+    content: string;
+    expression: "thinking";
+    usedFallback: boolean;
+  }> {
+    return {
+      content: `复盘第 ${input.frame.frameIndex} 手：${input.message}`,
+      expression: "thinking",
       usedFallback: false,
     };
   }

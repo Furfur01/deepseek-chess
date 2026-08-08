@@ -1,14 +1,19 @@
 import type {
   AffectState,
   Expression,
+  GameArchiveItem,
   GameSnapshot,
   MemoryItem,
   OpeningImportFormat,
   OpeningImportRecord,
   OpeningImportResult,
+  PikafishSettings,
+  PikafishStatus,
   ProviderCredentialStatus,
   ProviderModelCatalog,
   ProviderSettings,
+  ReplayChatReply,
+  ReplayDiscussionTurn,
   ServerEvent,
   TimelineMessage,
 } from "./types";
@@ -19,12 +24,16 @@ type RawGame = {
   id: string;
   status: "active" | "resigned" | "finished";
   fen: string;
+  initialFen: string;
   boardVersion: number;
   userColor: "red" | "black";
   turn: "red" | "black";
   coreStatus: { state: string; winner?: "red" | "black"; check?: boolean };
+  outcome: Record<string, unknown> | null;
   challengeState: "normal" | "encouraging" | "recovery";
   affect: AffectState;
+  createdAt: string;
+  updatedAt: string;
 };
 
 type RawMove = {
@@ -36,6 +45,10 @@ type RawMove = {
   beforeFen: string;
   afterFen: string;
   boardVersion: number;
+  phase: "opening" | "middle" | "end";
+  tags: string[];
+  evaluationDelta?: number;
+  reason?: string;
   createdAt: string;
 };
 
@@ -138,6 +151,10 @@ function statusOf(game: RawGame): GameSnapshot["status"] {
   if (game.status === "finished" || game.coreStatus.state !== "active") {
     if (game.coreStatus.winner === "red") return "red_won";
     if (game.coreStatus.winner === "black") return "black_won";
+    if (game.coreStatus.state === "draw-repetition" || game.coreStatus.state === "stalemate") {
+      return "draw";
+    }
+    return "finished";
   }
   return "playing";
 }
@@ -179,8 +196,10 @@ function normalizeView(view: RawGameView): GameSnapshot {
   return {
     id: view.game.id,
     fen: view.game.fen,
+    initialFen: view.game.initialFen,
     boardVersion: view.game.boardVersion,
     sequence: view.game.boardVersion,
+    userColor: view.game.userColor,
     turn: view.game.turn,
     status: statusOf(view.game),
     legalMoves: view.game.turn === view.game.userColor ? (view.legalMoves ?? []) : [],
@@ -188,11 +207,16 @@ function normalizeView(view: RawGameView): GameSnapshot {
     moves: view.moves.map((move) => ({
       id: move.id,
       ply: move.ply,
+      boardVersion: move.boardVersion,
       iccs: move.iccs,
       notation: move.notation,
       side: move.actor === "user" ? view.game.userColor : view.game.userColor === "red" ? "black" : "red",
       beforeFen: move.beforeFen,
       afterFen: move.afterFen,
+      phase: move.phase,
+      tags: move.tags,
+      evaluationDelta: move.evaluationDelta,
+      reason: move.reason,
       createdAt: move.createdAt,
     })),
     messages,
@@ -200,11 +224,15 @@ function normalizeView(view: RawGameView): GameSnapshot {
     challengeState: view.game.challengeState,
     expression,
     statusText: statusText(view.game, expression),
+    createdAt: view.game.createdAt,
+    updatedAt: view.game.updatedAt,
   };
 }
 
-async function getGame(gameId: string) {
-  return normalizeView(await request<RawGameView>(`/api/games/${gameId}`));
+async function getGame(gameId: string, signal?: AbortSignal) {
+  return normalizeView(
+    await request<RawGameView>(`/api/games/${gameId}`, { signal }),
+  );
 }
 
 export const api = {
@@ -215,6 +243,11 @@ export const api = {
     normalizeView(await request<RawGameView>("/api/games/latest")),
 
   getGame,
+
+  gameArchive: async (limit = 30) => {
+    const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
+    return request<{ games: GameArchiveItem[] }>(`/api/games?limit=${safeLimit}`);
+  },
 
   createGame: async () =>
     normalizeView(
@@ -262,6 +295,30 @@ export const api = {
       body: JSON.stringify({ message: text }),
     });
     return getGame(gameId);
+  },
+
+  replayChat: async (
+    gameId: string,
+    frameIndex: number,
+    message: string,
+    recentDiscussion: ReplayDiscussionTurn[],
+    signal?: AbortSignal,
+  ): Promise<ReplayChatReply> => {
+    const result = await request<Omit<ReplayChatReply, "expression"> & {
+      expression: string;
+    }>(`/api/games/${gameId}/replay/chat`, {
+      method: "POST",
+      signal,
+      body: JSON.stringify({
+        frameIndex,
+        message,
+        recentDiscussion: recentDiscussion.slice(-12),
+      }),
+    });
+    return {
+      ...result,
+      expression: normalizeExpression(result.expression),
+    };
   },
 
   memories: async () => {
@@ -377,6 +434,23 @@ export const api = {
       credential,
     };
   },
+
+  pikafishSettings: () =>
+    request<PikafishSettings>("/api/settings/pikafish", { cache: "no-store" }),
+
+  pikafishStatus: async (): Promise<PikafishStatus> => {
+    const status = await request<PikafishStatus>("/api/settings/pikafish/status", {
+      cache: "no-store",
+    });
+    return { state: status.state, available: status.available };
+  },
+
+  updatePikafishSettings: (settings: PikafishSettings) =>
+    request<PikafishSettings>("/api/settings/pikafish", {
+      method: "PUT",
+      cache: "no-store",
+      body: JSON.stringify(settings),
+    }),
 };
 
 export function subscribeToGame(

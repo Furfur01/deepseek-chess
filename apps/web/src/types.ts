@@ -14,11 +14,16 @@ export type AffectState = {
 export type MoveRecord = {
   id?: string;
   ply: number;
+  boardVersion: number;
   iccs: string;
   notation: string;
   side: "red" | "black";
-  beforeFen?: string;
-  afterFen?: string;
+  beforeFen: string;
+  afterFen: string;
+  phase: "opening" | "middle" | "end";
+  tags: string[];
+  evaluationDelta?: number;
+  reason?: string;
   createdAt?: string;
 };
 
@@ -30,16 +35,38 @@ export type TimelineMessage = {
   boardVersion?: number;
   move?: string;
   pending?: boolean;
+  replayDiscussion?: boolean;
+  replayFrameIndex?: number;
   createdAt: string;
+};
+
+export type ReplayDiscussionTurn = {
+  role: "user" | "companion";
+  content: string;
+  frameIndex: number;
+};
+
+export type ReplayChatReply = {
+  gameId: string;
+  frameIndex: number;
+  totalFrames: number;
+  boardVersion: number;
+  fen: string;
+  turn: "red" | "black";
+  content: string;
+  expression: Expression;
+  usedFallback: boolean;
 };
 
 export type GameSnapshot = {
   id: string;
   fen: string;
+  initialFen: string;
   boardVersion: number;
   sequence: number;
+  userColor: "red" | "black";
   turn: "red" | "black";
-  status: "playing" | "red_won" | "black_won" | "draw" | "resigned";
+  status: "playing" | "red_won" | "black_won" | "draw" | "resigned" | "finished";
   legalMoves: string[];
   lastMove?: string;
   moves: MoveRecord[];
@@ -48,6 +75,24 @@ export type GameSnapshot = {
   challengeState: ChallengeState;
   expression: Expression;
   statusText: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type GameArchiveItem = {
+  id: string;
+  status: "active" | "resigned" | "finished";
+  userColor: "red" | "black";
+  coreStatus: {
+    state: string;
+    winner?: "red" | "black";
+    check?: boolean;
+  };
+  outcome: Record<string, unknown> | null;
+  moveCount: number;
+  lastMoveNotation: string | null;
+  createdAt: string;
+  updatedAt: string;
 };
 
 export type MemoryItem = {
@@ -70,6 +115,20 @@ export type ProviderSettings = {
   timeoutMs: number;
   empathyEnabled: boolean;
   credential: ProviderCredentialStatus;
+};
+
+export type PikafishSettings = {
+  enabled: boolean;
+  threads: number;
+  hashMb: number;
+  moveTimeMs: number;
+  multiPv: number;
+  guidePlies: number;
+};
+
+export type PikafishStatus = {
+  state: string;
+  available: boolean;
 };
 
 export type ProviderModelCatalog = {
@@ -121,8 +180,10 @@ export const EMPTY_AFFECT: AffectState = {
 export const FALLBACK_GAME: GameSnapshot = {
   id: "offline-preview",
   fen: START_FEN,
+  initialFen: START_FEN,
   boardVersion: 0,
   sequence: 0,
+  userColor: "red",
   turn: "red",
   status: "playing",
   legalMoves: [],
@@ -141,4 +202,6 @@ export const FALLBACK_GAME: GameSnapshot = {
   challengeState: "normal",
   expression: "happy",
   statusText: "等你落子",
+  createdAt: new Date().toISOString(),
+  updatedAt: new Date().toISOString(),
 };

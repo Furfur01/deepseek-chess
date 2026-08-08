@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 type Piece = {
   id: string;
@@ -15,6 +15,8 @@ type BoardProps = {
   legalMoves: string[];
   lastMove?: string;
   disabled?: boolean;
+  mode?: "play" | "replay";
+  replayLabel?: string;
   onMove: (move: string) => void;
 };
 
@@ -102,7 +104,16 @@ function BoardLines() {
   );
 }
 
-export function Board({ fen, turn, legalMoves, lastMove, disabled, onMove }: BoardProps) {
+export function Board({
+  fen,
+  turn,
+  legalMoves,
+  lastMove,
+  disabled,
+  mode = "play",
+  replayLabel,
+  onMove,
+}: BoardProps) {
   const [selected, setSelected] = useState<string | null>(null);
   const pieces = useMemo(() => parseFen(fen), [fen]);
   const pieceBySquare = useMemo(
@@ -117,6 +128,8 @@ export function Board({ fen, turn, legalMoves, lastMove, disabled, onMove }: Boa
 
   const lastFrom = lastMove?.slice(0, 2);
   const lastTo = lastMove?.slice(2, 4);
+
+  useEffect(() => setSelected(null), [fen, disabled, mode]);
 
   function handleSquare(square: string) {
     if (disabled) return;
@@ -179,7 +192,10 @@ export function Board({ fen, turn, legalMoves, lastMove, disabled, onMove }: Boa
   });
 
   return (
-    <section className="board-wrap" aria-label="中国象棋棋盘">
+    <section
+      className={`board-wrap${mode === "replay" ? " is-replay" : ""}`}
+      aria-label={mode === "replay" ? `中国象棋复盘棋盘，${replayLabel ?? "只读局面"}` : "中国象棋棋盘"}
+    >
       <div className="board-corner corner-one" />
       <div className="board-corner corner-two" />
       <div className="board-canvas">
@@ -187,9 +203,9 @@ export function Board({ fen, turn, legalMoves, lastMove, disabled, onMove }: Boa
         <div className="board-points">{squares}</div>
       </div>
       <div className="board-caption">
-        <span>{turn === "red" ? "轮到你" : "DS 娘正在想"}</span>
+        <span>{mode === "replay" ? "复盘局面" : turn === "red" ? "轮到你" : "DS 娘正在想"}</span>
         <span className="caption-separator" />
-        <span>{selected ? `已选 ${selected.toUpperCase()}` : "执红先行"}</span>
+        <span>{mode === "replay" ? (replayLabel ?? "只读回看") : selected ? `已选 ${selected.toUpperCase()}` : "执红先行"}</span>
       </div>
     </section>
   );

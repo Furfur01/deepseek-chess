@@ -4,20 +4,52 @@ import { Board } from "./components/Board";
 import { CompanionPanel } from "./components/CompanionPanel";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { Drawer } from "./components/Drawer";
+import { ReplayControls } from "./components/ReplayControls";
+import { ReplayDrawerContent } from "./components/ReplayDrawerContent";
 import { ThemeSwitcher } from "./components/ThemeSwitcher";
+import { buildReplayFrame, clampReplayIndex, qualitativeMoveReview } from "./replay";
+import { replayReplyMatches, toReplayDiscussionTurns } from "./replay-chat";
+import {
+  DEFAULT_PIKAFISH_SETTINGS,
+  PIKAFISH_LIMITS,
+  isPikafishSettingsValid,
+  pikafishStatusLabel,
+  withPikafishEnabled,
+} from "./pikafish-settings";
 import {
   FALLBACK_GAME,
+  type GameArchiveItem,
   type GameSnapshot,
   type MemoryItem,
   type OpeningImportFormat,
   type OpeningImportRecord,
   type OpeningImportResult,
+  type PikafishSettings,
+  type PikafishStatus,
   type ProviderSettings,
   type ServerEvent,
   type ThemeName,
+  type TimelineMessage,
 } from "./types";
 
 type DrawerName = "record" | "memory" | "settings" | null;
+
+type ReplaySession =
+  | {
+      source: "current";
+      sessionId: number;
+      gameId: string;
+      index: number;
+      playing: boolean;
+    }
+  | {
+      source: "history";
+      sessionId: number;
+      gameId: string;
+      snapshot: GameSnapshot;
+      index: number;
+      playing: boolean;
+    };
 
 const gameInvalidationEvents = new Set([
   "game.restarted",
@@ -40,6 +72,11 @@ const fallbackSettings: ProviderSettings = {
   },
 };
 
+const fallbackPikafishStatus: PikafishStatus = {
+  state: "unavailable",
+  available: false,
+};
+
 function readTheme(): ThemeName {
   const value = localStorage.getItem("ds-companion-theme");
   return value === "night" || value === "manga" ? value : "sea";
@@ -56,12 +93,36 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [settings, setSettings] = useState<ProviderSettings>(fallbackSettings);
-  const [replayPly, setReplayPly] = useState<number | null>(null);
+  const [pikafishSettings, setPikafishSettings] = useState<PikafishSettings>(
+    DEFAULT_PIKAFISH_SETTINGS,
+  );
+  const [pikafishStatus, setPikafishStatus] = useState<PikafishStatus>(
+    fallbackPikafishStatus,
+  );
+  const [replay, setReplay] = useState<ReplaySession | null>(null);
+  const [replayDiscussion, setReplayDiscussion] = useState<TimelineMessage[]>([]);
+  const [replayChatBusy, setReplayChatBusy] = useState(false);
+  const [replayChatError, setReplayChatError] = useState<string | null>(null);
+  const [archive, setArchive] = useState<GameArchiveItem[]>([]);
+  const [archiveLoading, setArchiveLoading] = useState(false);
+  const [loadingGameId, setLoadingGameId] = useState<string | null>(null);
   const lastSequence = useRef(0);
+  const historyLoadSequence = useRef(0);
+  const historyLoadAbort = useRef<AbortController | null>(null);
+  const replayChatAbort = useRef<AbortController | null>(null);
+  const replayChatRequestSequence = useRef(0);
+  const replaySessionSequence = useRef(0);
 
   useEffect(() => {
     localStorage.setItem("ds-companion-theme", theme);
   }, [theme]);
+
+  useEffect(() => () => {
+    historyLoadSequence.current += 1;
+    historyLoadAbort.current?.abort();
+    replayChatRequestSequence.current += 1;
+    replayChatAbort.current?.abort();
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -144,7 +205,123 @@ export default function App() {
     };
   }, [game.id]);
 
-  useEffect(() => setReplayPly(null), [game.id, game.boardVersion]);
+  useEffect(() => {
+    if (!replay || replay.source === "history") return;
+    if (replay.gameId !== game.id) {
+      exitReplay();
+      return;
+    }
+    const index = clampReplayIndex(replay.index, game.moves.length);
+    if (index !== replay.index) {
+      cancelReplayChatRequest();
+      setReplay({ ...replay, index, playing: false });
+    }
+  }, [game.id, game.moves.length, replay?.gameId, replay?.index, replay?.source]);
+
+  const replayGame = replay?.source === "history" ? replay.snapshot : game;
+  const replayFrame = replay ? buildReplayFrame(replayGame, replay.index) : null;
+  const displayGame = replayFrame?.snapshot ?? game;
+  const isReplaying = replay !== null;
+  const replayIdentity = replay
+    ? { sessionId: replay.sessionId, gameId: replay.gameId, frameIndex: replay.index }
+    : null;
+  const replayIdentityRef = useRef(replayIdentity);
+  replayIdentityRef.current = replayIdentity;
+  const latestReplayReply = [...replayDiscussion]
+    .reverse()
+    .find((message) => message.role === "companion");
+  const companionDisplayGame = isReplaying
+    ? {
+        ...displayGame,
+        messages: [...displayGame.messages, ...replayDiscussion],
+        expression: latestReplayReply?.expression ?? displayGame.expression,
+        statusText: "陪你把这一手慢慢看清楚",
+      }
+    : displayGame;
+
+  useEffect(() => {
+    if (!replay?.playing) return;
+    if (drawer || confirmResign || confirmClearData) {
+      setReplay((current) =>
+        current?.playing ? { ...current, playing: false } : current,
+      );
+      return;
+    }
+    const total = replayGame.moves.length;
+    if (replay.index >= total) {
+      setReplay((current) => (current ? { ...current, playing: false } : current));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      cancelReplayChatRequest();
+      setReplay((current) => {
+        if (!current || !current.playing) return current;
+        const nextIndex = clampReplayIndex(current.index + 1, total);
+        return {
+          ...current,
+          index: nextIndex,
+          playing: nextIndex < total,
+        };
+      });
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [
+    replay?.playing,
+    replay?.index,
+    replayGame.id,
+    replayGame.moves.length,
+    drawer,
+    confirmResign,
+    confirmClearData,
+  ]);
+
+  useEffect(() => {
+    if (!replay) return;
+    const pauseWhenHidden = () => {
+      if (document.hidden) {
+        setReplay((current) => (current ? { ...current, playing: false } : current));
+      }
+    };
+    document.addEventListener("visibilitychange", pauseWhenHidden);
+    return () => document.removeEventListener("visibilitychange", pauseWhenHidden);
+  }, [Boolean(replay)]);
+
+  useEffect(() => {
+    if (!replay || drawer || confirmResign || confirmClearData) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.isContentEditable ||
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT"
+      ) {
+        return;
+      }
+      const total = replayGame.moves.length;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        exitReplay();
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        seekReplay((replay?.index ?? 0) - 1);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        seekReplay((replay?.index ?? 0) + 1);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        seekReplay(0);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        seekReplay(total);
+      } else if (event.key === " ") {
+        event.preventDefault();
+        toggleReplay();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [replay, replayGame.id, replayGame.moves.length, drawer, confirmResign, confirmClearData]);
 
   useEffect(() => {
     if (!toast) return;
@@ -153,7 +330,7 @@ export default function App() {
   }, [toast]);
 
   async function handleMove(move: string) {
-    if (busy || replayPly !== null || game.status !== "playing" || game.turn !== "red") return;
+    if (busy || isReplaying || game.status !== "playing" || game.turn !== "red") return;
     setBusy(true);
     if (!connected) {
       setToast("本地服务未连接，暂时不能落子。");
@@ -176,6 +353,7 @@ export default function App() {
   }
 
   async function handleChat(text: string) {
+    if (isReplaying) return;
     if (!connected) {
       setToast("本地服务未连接，消息还不能送达。");
       return;
@@ -195,6 +373,111 @@ export default function App() {
       setToast(error instanceof Error ? error.message : "消息没有送达");
     } finally {
       setBusy(false);
+    }
+  }
+
+  function cancelReplayChatRequest() {
+    replayChatRequestSequence.current += 1;
+    replayChatAbort.current?.abort();
+    replayChatAbort.current = null;
+    setReplayChatBusy(false);
+    setReplayChatError(null);
+  }
+
+  function clearReplayDiscussion() {
+    cancelReplayChatRequest();
+    replaySessionSequence.current += 1;
+    setReplayDiscussion([]);
+  }
+
+  function exitReplay() {
+    clearReplayDiscussion();
+    setReplay(null);
+  }
+
+  async function handleReplayChat(text: string) {
+    const identity = replayIdentityRef.current;
+    if (!identity || replayChatBusy) return;
+    if (!connected) {
+      setReplayChatError("本地服务还没连上，暂时不能一起复盘。");
+      return;
+    }
+
+    setReplay((current) => current ? { ...current, playing: false } : current);
+    const requestId = ++replayChatRequestSequence.current;
+    const controller = new AbortController();
+    replayChatAbort.current?.abort();
+    replayChatAbort.current = controller;
+    setReplayChatBusy(true);
+    setReplayChatError(null);
+
+    const now = new Date().toISOString();
+    const userMessage: TimelineMessage = {
+      id: `replay-user-${identity.sessionId}-${requestId}`,
+      role: "user",
+      text,
+      replayDiscussion: true,
+      replayFrameIndex: identity.frameIndex,
+      createdAt: now,
+    };
+    setReplayDiscussion((current) => [...current, userMessage]);
+
+    const recentDiscussion = toReplayDiscussionTurns(
+      replayDiscussion,
+      identity.frameIndex,
+    );
+
+    try {
+      const reply = await api.replayChat(
+        identity.gameId,
+        identity.frameIndex,
+        text,
+        recentDiscussion,
+        controller.signal,
+      );
+      const currentIdentity = replayIdentityRef.current;
+      if (
+        controller.signal.aborted ||
+        requestId !== replayChatRequestSequence.current ||
+        !currentIdentity ||
+        currentIdentity.sessionId !== identity.sessionId ||
+        currentIdentity.gameId !== identity.gameId ||
+        currentIdentity.frameIndex !== identity.frameIndex
+      ) {
+        return;
+      }
+      if (!replayReplyMatches(reply, identity)) {
+        setReplayChatError("她的回复对应不上这一手，已经替你拦下了。请再问一次。");
+        return;
+      }
+      setReplayDiscussion((current) => [
+        ...current,
+        {
+          id: `replay-companion-${identity.sessionId}-${requestId}`,
+          role: "companion",
+          text: reply.content,
+          expression: reply.expression,
+          replayDiscussion: true,
+          replayFrameIndex: identity.frameIndex,
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+    } catch (error) {
+      const currentIdentity = replayIdentityRef.current;
+      if (
+        controller.signal.aborted ||
+        requestId !== replayChatRequestSequence.current ||
+        !currentIdentity ||
+        currentIdentity.sessionId !== identity.sessionId
+      ) {
+        return;
+      }
+      setReplayChatError(error instanceof Error ? error.message : "她刚才没答上来，再问一次吧。");
+    } finally {
+      if (requestId === replayChatRequestSequence.current) {
+        replayChatAbort.current = null;
+        setReplayChatBusy(false);
+      }
     }
   }
 
@@ -257,7 +540,19 @@ export default function App() {
   }
 
   async function openDrawer(name: DrawerName) {
+    if (name !== "record") cancelHistoryLoad();
     setDrawer(name);
+    if (name === "record" && connected) {
+      setArchiveLoading(true);
+      try {
+        setArchive((await api.gameArchive(30)).games);
+      } catch {
+        setArchive([]);
+        setToast("历史棋局暂时没有读取到，当前这盘仍可复盘。");
+      } finally {
+        setArchiveLoading(false);
+      }
+    }
     if (name === "memory") {
       try {
         setMemories((await api.memories()).items);
@@ -266,18 +561,123 @@ export default function App() {
       }
     }
     if (name === "settings") {
-      try {
-        setSettings(await api.settings());
-      } catch {
-        setSettings(fallbackSettings);
+      const [providerResult, pikafishResult, pikafishStatusResult] = await Promise.allSettled([
+        api.settings(),
+        api.pikafishSettings(),
+        api.pikafishStatus(),
+      ]);
+      setSettings(
+        providerResult.status === "fulfilled" ? providerResult.value : fallbackSettings,
+      );
+      setPikafishSettings(
+        pikafishResult.status === "fulfilled"
+          ? pikafishResult.value
+          : DEFAULT_PIKAFISH_SETTINGS,
+      );
+      setPikafishStatus(
+        pikafishStatusResult.status === "fulfilled"
+          ? pikafishStatusResult.value
+          : fallbackPikafishStatus,
+      );
+    }
+  }
+
+  function cancelHistoryLoad() {
+    historyLoadSequence.current += 1;
+    historyLoadAbort.current?.abort();
+    historyLoadAbort.current = null;
+    setLoadingGameId(null);
+  }
+
+  function closeDrawer() {
+    cancelHistoryLoad();
+    setDrawer(null);
+  }
+
+  function startCurrentReplay(index = 0) {
+    if (game.moves.length === 0) return;
+    cancelHistoryLoad();
+    clearReplayDiscussion();
+    setReplay({
+      source: "current",
+      sessionId: replaySessionSequence.current,
+      gameId: game.id,
+      index: clampReplayIndex(index, game.moves.length),
+      playing: false,
+    });
+    setDrawer(null);
+  }
+
+  async function startHistoryReplay(gameId: string) {
+    if (loadingGameId === gameId) return;
+    cancelReplayChatRequest();
+    historyLoadAbort.current?.abort();
+    const controller = new AbortController();
+    const sequence = ++historyLoadSequence.current;
+    historyLoadAbort.current = controller;
+    setLoadingGameId(gameId);
+    try {
+      const snapshot = await api.getGame(gameId, controller.signal);
+      if (controller.signal.aborted || sequence !== historyLoadSequence.current) {
+        return;
+      }
+      clearReplayDiscussion();
+      setReplay({
+        source: "history",
+        sessionId: replaySessionSequence.current,
+        gameId,
+        snapshot,
+        index: 0,
+        playing: false,
+      });
+      setDrawer(null);
+    } catch (error) {
+      if (controller.signal.aborted || sequence !== historyLoadSequence.current) {
+        return;
+      }
+      setToast(error instanceof Error ? error.message : "这盘旧棋没有读取到");
+    } finally {
+      if (sequence === historyLoadSequence.current) {
+        historyLoadAbort.current = null;
+        setLoadingGameId(null);
       }
     }
   }
 
-  const latestMove = game.moves.at(-1);
-  const replayMove = replayPly === null ? undefined : game.moves.find((move) => move.ply === replayPly);
+  function seekReplay(index: number) {
+    const nextIndex = clampReplayIndex(index, replayGame.moves.length);
+    if (replay && nextIndex !== replay.index) cancelReplayChatRequest();
+    setReplay((current) => {
+      if (!current) return current;
+      return {
+        ...current,
+        index: nextIndex,
+        playing: false,
+      };
+    });
+  }
+
+  function toggleReplay() {
+    if (replay && !replay.playing && replay.index >= replayGame.moves.length) {
+      cancelReplayChatRequest();
+    }
+    setReplay((current) => {
+      if (!current || replayGame.moves.length === 0) return current;
+      return {
+        ...current,
+        index: !current.playing && current.index >= replayGame.moves.length ? 0 : current.index,
+        playing: !current.playing,
+      };
+    });
+  }
+
+  const currentReplayMove = replayFrame?.move;
+  const latestMove = isReplaying ? currentReplayMove : game.moves.at(-1);
+  const replayReview = currentReplayMove ? qualitativeMoveReview(currentReplayMove) : undefined;
   const turnLabel =
-    game.status === "playing"
+    isReplaying
+      ? `复盘 · ${replayFrame?.index ?? 0}/${replayFrame?.total ?? 0} 手`
+      : game.status === "playing"
       ? game.turn === "red"
         ? "你的回合"
         : "她的回合"
@@ -300,10 +700,10 @@ export default function App() {
         </div>
 
         <div className="game-state">
-          <span className="turn-mark">{game.turn === "red" ? "红" : "黑"}</span>
+          <span className="turn-mark">{displayGame.turn === "red" ? "红" : "黑"}</span>
           <div>
             <strong>{turnLabel}</strong>
-            <span>{latestMove ? `刚才：${latestMove.notation}` : "新局 · 你执红"}</span>
+            <span>{latestMove ? `${isReplaying ? "当前" : "刚才"}：${latestMove.notation}` : isReplaying ? "开局位置" : "新局 · 你执红"}</span>
           </div>
         </div>
 
@@ -318,10 +718,16 @@ export default function App() {
         <section className="game-column">
           <div className="game-meta">
             <div>
-              <span className="meta-kicker">第 {Math.floor(game.moves.length / 2) + 1} 回合</span>
+              <span className="meta-kicker">
+                {isReplaying
+                  ? `${replay?.source === "history" ? "往局" : "本局"}复盘 · 第 ${replayFrame?.index ?? 0}/${replayFrame?.total ?? 0} 手`
+                  : `第 ${Math.floor(game.moves.length / 2) + 1} 回合`}
+              </span>
               <h2>
-                {replayMove
-                  ? `正在回看第 ${replayMove.ply} 手 · ${replayMove.notation}`
+                {isReplaying
+                  ? currentReplayMove
+                    ? `${currentReplayMove.side === "red" ? "红方" : "黑方"} · ${currentReplayMove.notation}`
+                    : "从棋子尚未移动时开始"
                   : game.status === "playing"
                     ? "慢慢想，我不催你"
                     : "这盘棋已经有了结尾"}
@@ -330,89 +736,84 @@ export default function App() {
             <button
               className="record-link"
               type="button"
-              onClick={() => replayMove ? setReplayPly(null) : void openDrawer("record")}
+              onClick={() => void openDrawer("record")}
             >
-              {replayMove ? "回到当前局面" : "查看棋谱"} <span>{replayMove ? "↩" : "↗"}</span>
+              {isReplaying ? "切换棋谱" : "棋谱与复盘"} <span>↗</span>
             </button>
           </div>
 
           <Board
-            fen={replayMove?.afterFen ?? game.fen}
-            turn={game.turn}
-            legalMoves={replayMove ? [] : game.legalMoves}
-            lastMove={replayMove?.iccs ?? game.lastMove}
-            disabled={
-              busy || !connected || replayMove !== undefined || game.status !== "playing"
-            }
+            fen={displayGame.fen}
+            turn={displayGame.turn}
+            legalMoves={isReplaying ? [] : game.legalMoves}
+            lastMove={isReplaying ? currentReplayMove?.iccs : game.lastMove}
+            disabled={busy || !connected || isReplaying || game.status !== "playing"}
+            mode={isReplaying ? "replay" : "play"}
+            replayLabel={isReplaying ? `第 ${replayFrame?.index ?? 0}/${replayFrame?.total ?? 0} 手` : undefined}
             onMove={(move) => void handleMove(move)}
           />
 
-          <div className="game-controls">
-            <button type="button" disabled={busy || !connected || replayMove !== undefined || game.moves.length === 0} onClick={() => void undo()}>
-              悔一步
-            </button>
-            <button type="button" disabled={busy || !connected || replayMove !== undefined || game.status !== "playing"} onClick={() => setConfirmResign(true)}>
-              先到这里
-            </button>
-            <span className="control-note">
-              <i className={connected ? "is-connected" : ""} />
-              {connected ? "本地保存中" : "等待本地服务"}
-            </span>
-            <button
-              className="primary-button"
-              type="button"
-              disabled={busy || (!connected && !replayMove)}
-              onClick={() => replayMove ? setReplayPly(null) : void restart()}
-            >
-              {replayMove ? "继续当前对局" : "重新摆一盘"}
-            </button>
-          </div>
+          {isReplaying && replayFrame && replay ? (
+            <ReplayControls
+              index={replayFrame.index}
+              total={replayFrame.total}
+              playing={replay.playing}
+              moveLabel={currentReplayMove?.notation ?? "开局位置"}
+              reviewLabel={replayReview?.label}
+              reviewTone={replayReview?.tone}
+              sourceLabel={replay.source === "history" ? `往局 · ${new Date(replayGame.createdAt).toLocaleDateString("zh-CN")}` : "本局复盘"}
+              onSeek={seekReplay}
+              onTogglePlay={toggleReplay}
+              onOpenRecord={() => void openDrawer("record")}
+              onExit={exitReplay}
+            />
+          ) : (
+            <div className="game-controls">
+              <button type="button" disabled={busy || !connected || game.moves.length === 0} onClick={() => void undo()}>
+                悔一步
+              </button>
+              <button type="button" disabled={busy || !connected || game.status !== "playing"} onClick={() => setConfirmResign(true)}>
+                先到这里
+              </button>
+              <span className="control-note">
+                <i className={connected ? "is-connected" : ""} />
+                {connected ? "本地保存中" : "等待本地服务"}
+              </span>
+              <button className="primary-button" type="button" disabled={busy || !connected} onClick={() => void restart()}>
+                重新摆一盘
+              </button>
+            </div>
+          )}
         </section>
 
-        <CompanionPanel game={game} connected={connected} busy={busy} onChat={handleChat} />
+        <CompanionPanel
+          game={companionDisplayGame}
+          connected={connected}
+          busy={isReplaying ? replayChatBusy : busy}
+          replayMode={isReplaying}
+          replayFrameIndex={replayFrame?.index ?? 0}
+          chatError={isReplaying ? replayChatError : null}
+          onChat={isReplaying ? handleReplayChat : handleChat}
+        />
       </div>
 
-      <Drawer open={drawer === "record"} title="这一盘的棋谱" eyebrow="BOARD LOG" onClose={() => setDrawer(null)}>
-        {game.moves.length === 0 ? (
-          <div className="drawer-empty">
-            <span>棋谱还是空的</span>
-            <p>第一步落下后，这里会把你们的每个来回排成时间线。</p>
-          </div>
-        ) : (
-          <ol className="move-list">
-            {Array.from({ length: Math.ceil(game.moves.length / 2) }, (_, index) => {
-              const red = game.moves[index * 2];
-              const black = game.moves[index * 2 + 1];
-              return (
-                <li key={index}>
-                  <span>{index + 1}</span>
-                  <button
-                    type="button"
-                    disabled={!red?.afterFen}
-                    onClick={() => {
-                      if (!red) return;
-                      setReplayPly(red.ply);
-                      setDrawer(null);
-                    }}
-                  >
-                    {red?.notation ?? "—"}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!black?.afterFen}
-                    onClick={() => {
-                      if (!black) return;
-                      setReplayPly(black.ply);
-                      setDrawer(null);
-                    }}
-                  >
-                    {black?.notation ?? "…"}
-                  </button>
-                </li>
-              );
-            })}
-          </ol>
-        )}
+      <Drawer open={drawer === "record"} title="棋谱与复盘" eyebrow="REPLAY ROOM" onClose={closeDrawer}>
+        <ReplayDrawerContent
+          currentGame={game}
+          replayGame={replayGame}
+          replayIndex={replay?.index ?? replayGame.moves.length}
+          active={drawer === "record"}
+          archive={archive}
+          loadingArchive={archiveLoading}
+          loadingGameId={loadingGameId}
+          onStartCurrent={startCurrentReplay}
+          onLoadHistory={(gameId) => void startHistoryReplay(gameId)}
+          onSelectMove={(index) => {
+            if (replay) seekReplay(index);
+            else startCurrentReplay(index);
+            closeDrawer();
+          }}
+        />
       </Drawer>
 
       <Drawer open={drawer === "memory"} title="她记住的事" eyebrow="LOCAL MEMORY" onClose={() => setDrawer(null)}>
@@ -458,6 +859,8 @@ export default function App() {
           active={drawer === "settings"}
           connected={connected}
           settings={settings}
+          pikafishSettings={pikafishSettings}
+          pikafishStatus={pikafishStatus}
           onClearData={() => setConfirmClearData(true)}
           onClearCredential={async () => {
             if (!connected) return fallbackSettings.credential;
@@ -471,23 +874,27 @@ export default function App() {
             );
             return refreshed.credential;
           }}
-          onSave={async (next, apiKey) => {
+          onSave={async (next, nextPikafish, apiKey) => {
             try {
               if (!connected) throw new Error("LOCAL_SERVICE_OFFLINE");
               if (apiKey) {
                 await api.updateProviderCredential(next.baseUrl, apiKey);
               }
-              const saved = await api.updateSettings({
-                baseUrl: next.baseUrl,
-                model: next.model,
-                timeoutMs: next.timeoutMs,
-                empathyEnabled: next.empathyEnabled,
-              });
+              const [saved, savedPikafish] = await Promise.all([
+                api.updateSettings({
+                  baseUrl: next.baseUrl,
+                  model: next.model,
+                  timeoutMs: next.timeoutMs,
+                  empathyEnabled: next.empathyEnabled,
+                }),
+                api.updatePikafishSettings(nextPikafish),
+              ]);
               setSettings(saved);
+              setPikafishSettings(savedPikafish);
               setToast("设置已经收好。");
               setDrawer(null);
             } catch (error) {
-              setToast("连接设置没有保存，请检查地址与 Key。");
+              setToast("设置没有保存，请检查模型连接与皮卡鱼参数。");
               throw error;
             }
           }}
@@ -525,7 +932,11 @@ export default function App() {
                 setGame({ ...FALLBACK_GAME, messages: [...FALLBACK_GAME.messages] });
               }
               setMemories([]);
+              exitReplay();
+              setArchive([]);
               setSettings(fallbackSettings);
+              setPikafishSettings(DEFAULT_PIKAFISH_SETTINGS);
+              setPikafishStatus(fallbackPikafishStatus);
               setDrawer(null);
               setToast("本地记录已经彻底清空。");
             } catch (error) {
@@ -626,6 +1037,8 @@ function SettingsForm({
   active,
   connected,
   settings,
+  pikafishSettings,
+  pikafishStatus,
   onSave,
   onClearCredential,
   onClearData,
@@ -633,11 +1046,18 @@ function SettingsForm({
   active: boolean;
   connected: boolean;
   settings: ProviderSettings;
-  onSave: (settings: ProviderSettings, apiKey?: string) => Promise<void>;
+  pikafishSettings: PikafishSettings;
+  pikafishStatus: PikafishStatus;
+  onSave: (
+    settings: ProviderSettings,
+    pikafishSettings: PikafishSettings,
+    apiKey?: string,
+  ) => Promise<void>;
   onClearCredential: () => Promise<ProviderSettings["credential"]>;
   onClearData: () => void;
 }) {
   const [draft, setDraft] = useState(settings);
+  const [pikafishDraft, setPikafishDraft] = useState(pikafishSettings);
   const [apiKey, setApiKey] = useState("");
   const [models, setModels] = useState<string[]>([]);
   const [discovery, setDiscovery] = useState<ModelDiscoveryState>({ status: "idle" });
@@ -647,6 +1067,7 @@ function SettingsForm({
   const discoveryAbort = useRef<AbortController | null>(null);
 
   useEffect(() => setDraft(settings), [settings]);
+  useEffect(() => setPikafishDraft(pikafishSettings), [pikafishSettings]);
 
   useEffect(() => {
     if (active) return;
@@ -669,7 +1090,8 @@ function SettingsForm({
     Boolean(normalizedDraftUrl) &&
     draft.model.trim().length > 0 &&
     draft.timeoutMs >= 1000 &&
-    draft.timeoutMs <= 30000;
+    draft.timeoutMs <= 30000 &&
+    isPikafishSettingsValid(pikafishDraft);
 
   async function discoverModels(baseUrl: string, key: string | undefined) {
     const sequence = ++discoverySequence.current;
@@ -760,7 +1182,7 @@ function SettingsForm({
     if (!valid || !connected || saving) return;
     setSaving(true);
     try {
-      await onSave(draft, apiKey || undefined);
+      await onSave(draft, pikafishDraft, apiKey || undefined);
       setApiKey("");
     } catch {
       // The parent displays a deliberately credential-free error message.
@@ -849,6 +1271,107 @@ function SettingsForm({
           onChange={(event) => setDraft({ ...draft, empathyEnabled: event.target.checked })}
         />
       </label>
+      <fieldset className="pikafish-settings">
+        <legend>棋力与皮卡鱼</legend>
+        <label className="toggle-row pikafish-toggle">
+          <span>
+            <strong>启用路线指导</strong>
+            <small>关闭后仍会保留下面的参数。</small>
+          </span>
+          <input
+            type="checkbox"
+            checked={pikafishDraft.enabled}
+            onChange={(event) =>
+              setPikafishDraft(
+                withPikafishEnabled(pikafishDraft, event.target.checked),
+              )
+            }
+          />
+        </label>
+        <p className="pikafish-explanation">
+          皮卡鱼提供可靠候选路线；DS 娘仍会按性格、计划和当下情绪选招，界面不会显示引擎分数。
+        </p>
+        <div
+          className={`pikafish-runtime-status${pikafishDraft.enabled && pikafishStatus.available ? " is-ready" : ""}`}
+          role="status"
+        >
+          <i aria-hidden="true" />
+          <span>{pikafishStatusLabel(pikafishStatus, pikafishDraft.enabled)}</span>
+        </div>
+        <div className="pikafish-grid">
+          <label>
+            <span>CPU 线程</span>
+            <input
+              name="pikafish-threads"
+              type="number"
+              min={PIKAFISH_LIMITS.threads.min}
+              max={PIKAFISH_LIMITS.threads.max}
+              value={pikafishDraft.threads}
+              disabled={!pikafishDraft.enabled}
+              onChange={(event) =>
+                setPikafishDraft({ ...pikafishDraft, threads: Number(event.target.value) })
+              }
+            />
+          </label>
+          <label>
+            <span>内存（MB）</span>
+            <input
+              name="pikafish-hash"
+              type="number"
+              min={PIKAFISH_LIMITS.hashMb.min}
+              max={PIKAFISH_LIMITS.hashMb.max}
+              value={pikafishDraft.hashMb}
+              disabled={!pikafishDraft.enabled}
+              onChange={(event) =>
+                setPikafishDraft({ ...pikafishDraft, hashMb: Number(event.target.value) })
+              }
+            />
+          </label>
+          <label>
+            <span>每步时间（毫秒）</span>
+            <input
+              name="pikafish-move-time"
+              type="number"
+              min={PIKAFISH_LIMITS.moveTimeMs.min}
+              max={PIKAFISH_LIMITS.moveTimeMs.max}
+              step={10}
+              value={pikafishDraft.moveTimeMs}
+              disabled={!pikafishDraft.enabled}
+              onChange={(event) =>
+                setPikafishDraft({ ...pikafishDraft, moveTimeMs: Number(event.target.value) })
+              }
+            />
+          </label>
+          <label>
+            <span>候选路线数</span>
+            <input
+              name="pikafish-multipv"
+              type="number"
+              min={PIKAFISH_LIMITS.multiPv.min}
+              max={PIKAFISH_LIMITS.multiPv.max}
+              value={pikafishDraft.multiPv}
+              disabled={!pikafishDraft.enabled}
+              onChange={(event) =>
+                setPikafishDraft({ ...pikafishDraft, multiPv: Number(event.target.value) })
+              }
+            />
+          </label>
+          <label className="pikafish-guide-field">
+            <span>指导长度（半回合）</span>
+            <input
+              name="pikafish-guide-plies"
+              type="number"
+              min={PIKAFISH_LIMITS.guidePlies.min}
+              max={PIKAFISH_LIMITS.guidePlies.max}
+              value={pikafishDraft.guidePlies}
+              disabled={!pikafishDraft.enabled}
+              onChange={(event) =>
+                setPikafishDraft({ ...pikafishDraft, guidePlies: Number(event.target.value) })
+              }
+            />
+          </label>
+        </div>
+      </fieldset>
       <div className="key-status">
         <span className={settings.credential.usableForCurrentBaseUrl ? "is-ready" : ""} />
         <div>

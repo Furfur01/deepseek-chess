@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import {
   DEFAULT_AFFECT,
+  DEFAULT_PIKAFISH_CONFIG,
   DEFAULT_PROVIDER_CONFIG,
   type AffectState,
   type ChallengeState,
@@ -11,12 +12,14 @@ import {
   type CorePosition,
   type EmotionSnapshot,
   type Expression,
+  type GameArchiveSummary,
   type MemoryRecord,
   type OpeningCandidate,
   type OpeningImportRecord,
   type PersistedGame,
   type PersistedMessage,
   type PersistedMove,
+  type PikafishConfig,
   type ProviderConfig,
   type RelationshipSummary,
 } from "./types.ts";
@@ -61,6 +64,21 @@ function gameFromRow(row: SqlRow): PersistedGame {
     undoCount: Number(row.undo_count),
     distressSignalCount: Number(row.distress_signal_count),
     recoveryProgress: Number(row.recovery_progress),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function gameArchiveSummaryFromRow(row: SqlRow): GameArchiveSummary {
+  return {
+    id: String(row.id),
+    status: row.status as GameArchiveSummary["status"],
+    userColor: row.user_color as Color,
+    coreStatus: parseJson(String(row.core_status_json), { state: "active" }),
+    outcome: parseJson<Record<string, unknown> | null>(row.outcome_json, null),
+    moveCount: Number(row.move_count),
+    lastMoveNotation:
+      row.last_move_notation === null ? null : String(row.last_move_notation),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -330,6 +348,40 @@ export class CompanionDatabase {
       .prepare("SELECT * FROM games ORDER BY updated_at DESC LIMIT 1")
       .get() as SqlRow | undefined;
     return row ? gameFromRow(row) : null;
+  }
+
+  listGames(limit = 30): GameArchiveSummary[] {
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const rows = this.sqlite
+      .prepare(`
+        SELECT
+          g.id,
+          g.status,
+          g.user_color,
+          g.core_status_json,
+          g.outcome_json,
+          g.created_at,
+          g.updated_at,
+          (
+            SELECT COUNT(*)
+            FROM moves AS counted_move
+            WHERE counted_move.game_id = g.id
+              AND counted_move.is_undone = 0
+          ) AS move_count,
+          (
+            SELECT last_move.notation
+            FROM moves AS last_move
+            WHERE last_move.game_id = g.id
+              AND last_move.is_undone = 0
+            ORDER BY last_move.ply DESC
+            LIMIT 1
+          ) AS last_move_notation
+        FROM games AS g
+        ORDER BY g.created_at DESC, g.id DESC
+        LIMIT ?
+      `)
+      .all(safeLimit) as SqlRow[];
+    return rows.map(gameArchiveSummaryFromRow);
   }
 
   recordMove(input: RecordMoveInput): {
@@ -738,13 +790,56 @@ export class CompanionDatabase {
     const rows = this.sqlite
       .prepare(`
         SELECT * FROM (
-          SELECT * FROM messages
-          WHERE game_id = ? AND stale = 0
-          ORDER BY created_at DESC
+          SELECT current_message.*, current_message.rowid AS storage_order
+          FROM messages AS current_message
+          WHERE current_message.game_id = ?
+            AND current_message.stale = 0
+            AND NOT EXISTS (
+              SELECT 1
+              FROM moves AS undone_move
+              WHERE undone_move.game_id = current_message.game_id
+                AND undone_move.board_version = current_message.board_version
+                AND undone_move.is_undone = 1
+            )
+          ORDER BY current_message.created_at DESC, current_message.rowid DESC
           LIMIT ?
-        ) ORDER BY created_at
+        ) ORDER BY created_at, storage_order
       `)
       .all(gameId, Math.max(1, Math.min(200, Math.floor(limit)))) as SqlRow[];
+    return rows.map(messageFromRow);
+  }
+
+  listMessagesThroughVersion(
+    gameId: string,
+    maxBoardVersion: number,
+    limit = 30,
+  ): PersistedMessage[] {
+    const rows = this.sqlite
+      .prepare(`
+        SELECT * FROM (
+          SELECT current_message.*, current_message.rowid AS storage_order
+          FROM messages AS current_message
+          WHERE current_message.game_id = ?
+            AND current_message.stale = 0
+            AND current_message.board_version IS NOT NULL
+            AND current_message.board_version >= 0
+            AND current_message.board_version <= ?
+            AND NOT EXISTS (
+              SELECT 1
+              FROM moves AS undone_move
+              WHERE undone_move.game_id = current_message.game_id
+                AND undone_move.board_version = current_message.board_version
+                AND undone_move.is_undone = 1
+            )
+          ORDER BY current_message.created_at DESC, current_message.rowid DESC
+          LIMIT ?
+        ) ORDER BY created_at, storage_order
+      `)
+      .all(
+        gameId,
+        Math.max(0, Math.floor(maxBoardVersion)),
+        Math.max(1, Math.min(200, Math.floor(limit))),
+      ) as SqlRow[];
     return rows.map(messageFromRow);
   }
 
@@ -952,6 +1047,73 @@ export class CompanionDatabase {
       `)
       .run(JSON.stringify(config), now());
     return this.getProviderConfig();
+  }
+
+  getPikafishConfig(): PikafishConfig {
+    const row = this.sqlite
+      .prepare("SELECT value_json FROM settings WHERE key = 'pikafish'")
+      .get() as SqlRow | undefined;
+    const stored = row
+      ? parseJson<Partial<PikafishConfig>>(row.value_json, {})
+      : {};
+    const integerOrDefault = (
+      value: unknown,
+      fallback: number,
+      min: number,
+      max: number,
+    ): number =>
+      Number.isInteger(value) && (value as number) >= min && (value as number) <= max
+        ? (value as number)
+        : fallback;
+    return {
+      enabled:
+        typeof stored.enabled === "boolean"
+          ? stored.enabled
+          : DEFAULT_PIKAFISH_CONFIG.enabled,
+      threads: integerOrDefault(
+        stored.threads,
+        DEFAULT_PIKAFISH_CONFIG.threads,
+        1,
+        16,
+      ),
+      hashMb: integerOrDefault(
+        stored.hashMb,
+        DEFAULT_PIKAFISH_CONFIG.hashMb,
+        16,
+        2048,
+      ),
+      moveTimeMs: integerOrDefault(
+        stored.moveTimeMs,
+        DEFAULT_PIKAFISH_CONFIG.moveTimeMs,
+        50,
+        5000,
+      ),
+      multiPv: integerOrDefault(
+        stored.multiPv,
+        DEFAULT_PIKAFISH_CONFIG.multiPv,
+        2,
+        8,
+      ),
+      guidePlies: integerOrDefault(
+        stored.guidePlies,
+        DEFAULT_PIKAFISH_CONFIG.guidePlies,
+        1,
+        16,
+      ),
+    };
+  }
+
+  setPikafishConfig(config: PikafishConfig): PikafishConfig {
+    this.sqlite
+      .prepare(`
+        INSERT INTO settings (key, value_json, updated_at)
+        VALUES ('pikafish', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+          value_json = excluded.value_json,
+          updated_at = excluded.updated_at
+      `)
+      .run(JSON.stringify(config), now());
+    return this.getPikafishConfig();
   }
 
   getConsiderateMode(fallback = true): boolean {

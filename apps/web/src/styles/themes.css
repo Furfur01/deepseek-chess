@@ -46,6 +46,23 @@
   color: #18272d;
 }
 
+.theme-night .review-badge.is-positive,
+.theme-night .replay-move-list i.is-positive {
+  color: #70c795;
+}
+
+.theme-night .review-badge.is-warning,
+.theme-night .replay-move-list i.is-warning {
+  color: #efbd72;
+}
+
+.theme-night .review-badge.is-negative,
+.theme-night .review-badge.is-critical,
+.theme-night .replay-move-list i.is-negative,
+.theme-night .replay-move-list i.is-critical {
+  color: #f29b82;
+}
+
 .theme-manga {
   --page: #eee5d5;
   --surface: #fffaf0;
@@ -159,4 +176,22 @@
 
 .theme-manga .timeline-line {
   background: rgba(22, 26, 28, 0.22);
+}
+
+.theme-manga .replay-transport button,
+.theme-manga .replay-actions button,
+.theme-manga .current-game-card,
+.theme-manga .current-game-card > button,
+.theme-manga .game-history-list button,
+.theme-manga .replay-move-list button {
+  border: 2px solid var(--ink);
+  border-radius: 3px;
+  box-shadow: 2px 2px 0 var(--ink);
+}
+
+.theme-manga .replay-transport .replay-play,
+.theme-manga .replay-move-list button.is-current,
+.theme-manga .current-game-card > button {
+  background: var(--accent);
+  color: #fff;
 }

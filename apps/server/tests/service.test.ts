@@ -8,6 +8,7 @@ import type {
   EventEnvelope,
   PositionEvaluatorPort,
   ProviderConfig,
+  ReplayChatReplyInput,
   RoundReplyInput,
 } from "../src/types.ts";
 import { DeferredRoundProvider, FakeCore, FakeProvider } from "./helpers.ts";
@@ -185,6 +186,64 @@ test("model reply that finishes after undo is stored stale and never broadcast",
   }
 });
 
+test("undo hides prior branch dialogue while later chat and resignation remain visible", async () => {
+  const { database, service } = fixture();
+  try {
+    const created = await service.createGame();
+    const moved = await service.submitMove({
+      gameId: created.game.id,
+      move: "h2e2",
+      expectedBoardVersion: 0,
+    });
+    await service.waitForIdle();
+    assert.ok(
+      database
+        .listMessages(created.game.id)
+        .some((message) => message.kind === "move-reaction"),
+    );
+
+    const undone = await service.undo({
+      gameId: created.game.id,
+      expectedBoardVersion: moved.game.boardVersion,
+    });
+    await service.chat({
+      gameId: created.game.id,
+      message: "这步撤销后，我们接着聊。",
+    });
+    await service.resign({
+      gameId: created.game.id,
+      expectedBoardVersion: undone.game.boardVersion,
+    });
+
+    const visible = database.listMessages(created.game.id);
+    assert.ok(
+      visible.every(
+        (message) =>
+          message.kind !== "move-reaction" && message.kind !== "move-line",
+      ),
+    );
+    assert.ok(
+      visible.some((message) => message.content === "这步撤销后，我们接着聊。"),
+    );
+    assert.ok(
+      visible.some(
+        (message) =>
+          message.kind === "system" &&
+          message.expression === "comfort" &&
+          message.content === "这盘就到这里吧。输赢先放一边，我还在陪你。",
+      ),
+    );
+    assert.equal(visible.length, 4);
+    const storedCount = database.sqlite
+      .prepare("SELECT COUNT(*) AS count FROM messages WHERE game_id = ?")
+      .get(created.game.id) as { count: number };
+    assert.equal(Number(storedCount.count), 6);
+  } finally {
+    await service.waitForIdle();
+    database.close();
+  }
+});
+
 test("considerate mode needs corroborated distress, not one negative phrase", async () => {
   const { database, service } = fixture();
   try {
@@ -225,6 +284,270 @@ test("explicitly authorized chat facts become editable local memories", async ()
     );
     assert.match(database.listMemories({ kind: "nickname" })[0]!.content, /小棋手/u);
   } finally {
+    database.close();
+  }
+});
+
+test("replay chat receives a server-built frame and never mutates or broadcasts", async () => {
+  class CapturingReplayProvider extends FakeProvider {
+    replayInput: ReplayChatReplyInput | undefined;
+    replayTimeoutMs: number | undefined;
+
+    override generateReplayChatReply(
+      input: ReplayChatReplyInput,
+      config: ProviderConfig,
+    ) {
+      this.replayInput = input;
+      this.replayTimeoutMs = config.timeoutMs;
+      return super.generateReplayChatReply(input, config);
+    }
+  }
+
+  const provider = new CapturingReplayProvider();
+  const { database, events, service } = fixture(provider);
+  try {
+    const created = await service.createGame();
+    await service.submitMove({
+      gameId: created.game.id,
+      move: "h2e2",
+      expectedBoardVersion: 0,
+    });
+    await service.waitForIdle();
+    database.addMemory({
+      kind: "nickname",
+      content: "用户希望被称为“小棋手”。",
+      sourceGameId: created.game.id,
+    });
+
+    const before = {
+      game: database.getGame(created.game.id),
+      messages: database.sqlite
+        .prepare("SELECT COUNT(*) AS count FROM messages WHERE game_id = ?")
+        .get(created.game.id),
+      memories: database.sqlite.prepare("SELECT COUNT(*) AS count FROM memories").get(),
+      emotions: database.sqlite
+        .prepare("SELECT COUNT(*) AS count FROM emotion_snapshots WHERE game_id = ?")
+        .get(created.game.id),
+      sequence: events.currentSequence(),
+      relationship: database.getRelationshipSummary(),
+      relationshipRow: database.sqlite
+        .prepare("SELECT value_json, updated_at FROM settings WHERE key = 'relationship'")
+        .get(),
+    };
+
+    const result = await service.replayChat({
+      gameId: created.game.id,
+      message: "这一步当时发生了什么？",
+      frameIndex: 1,
+      recentDiscussion: [
+        { role: "user", content: "先看第一手。", frameIndex: 1 },
+        { role: "companion", content: "好呀。", frameIndex: 0 },
+      ],
+    });
+
+    assert.equal(result.frameIndex, 1);
+    assert.equal(result.totalFrames, 2);
+    assert.equal(result.fen, "fake:1:black");
+    assert.equal(result.turn, "black");
+    assert.equal(provider.replayInput?.frame.fen, "fake:1:black");
+    assert.equal(provider.replayInput?.frame.currentMove?.iccs, "h2e2");
+    assert.equal(provider.replayInput?.frame.previousMove, null);
+    assert.deepEqual(
+      provider.replayInput?.recentDiscussion.map((message) => message.frameIndex),
+      [1, 0],
+    );
+    assert.equal(provider.replayInput?.memories[0]?.kind, "nickname");
+    assert.equal(provider.replayTimeoutMs, database.getProviderConfig().timeoutMs);
+    assert.equal(
+      provider.replayInput?.relationshipSummary,
+      before.relationship.summary,
+    );
+    assert.ok(
+      provider.replayInput?.frame.visibleMessages.every(
+        (message) => (message.boardVersion ?? Infinity) <= 1,
+      ),
+    );
+
+    assert.deepEqual(database.getGame(created.game.id), before.game);
+    assert.deepEqual(
+      database.sqlite
+        .prepare("SELECT COUNT(*) AS count FROM messages WHERE game_id = ?")
+        .get(created.game.id),
+      before.messages,
+    );
+    assert.deepEqual(
+      database.sqlite.prepare("SELECT COUNT(*) AS count FROM memories").get(),
+      before.memories,
+    );
+    assert.deepEqual(
+      database.sqlite
+        .prepare("SELECT COUNT(*) AS count FROM emotion_snapshots WHERE game_id = ?")
+        .get(created.game.id),
+      before.emotions,
+    );
+    assert.equal(events.currentSequence(), before.sequence);
+    assert.deepEqual(
+      database.sqlite
+        .prepare("SELECT value_json, updated_at FROM settings WHERE key = 'relationship'")
+        .get(),
+      before.relationshipRow,
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("replay chat excludes undone branch dialogue and keeps the active gap context", async () => {
+  class CapturingReplayProvider extends FakeProvider {
+    replayInput: ReplayChatReplyInput | undefined;
+
+    override generateReplayChatReply(
+      input: ReplayChatReplyInput,
+      config: ProviderConfig,
+    ) {
+      this.replayInput = input;
+      return super.generateReplayChatReply(input, config);
+    }
+  }
+
+  const provider = new CapturingReplayProvider();
+  const { database, service } = fixture(provider);
+  try {
+    const created = await service.createGame();
+    const oldBranch = await service.submitMove({
+      gameId: created.game.id,
+      move: "h2e2",
+      expectedBoardVersion: 0,
+    });
+    await service.waitForIdle();
+    database.addMessage({
+      gameId: created.game.id,
+      role: "user",
+      kind: "chat",
+      content: "旧分支内容",
+      boardVersion: 1,
+    });
+    const undone = await service.undo({
+      gameId: created.game.id,
+      expectedBoardVersion: oldBranch.game.boardVersion,
+    });
+    database.addMessage({
+      gameId: created.game.id,
+      role: "user",
+      kind: "chat",
+      content: "悔棋后保留的内容",
+      boardVersion: undone.game.boardVersion,
+    });
+    await service.submitMove({
+      gameId: created.game.id,
+      move: "h2e2",
+      expectedBoardVersion: undone.game.boardVersion,
+    });
+
+    await service.replayChat({
+      gameId: created.game.id,
+      message: "看现在这条主线。",
+      frameIndex: 1,
+    });
+    const context = provider.replayInput?.frame.visibleMessages.map(
+      (message) => message.content,
+    );
+    assert.ok(context?.includes("悔棋后保留的内容"));
+    assert.ok(!context?.includes("旧分支内容"));
+    assert.equal(provider.replayInput?.frame.currentMove?.boardVersion, 4);
+  } finally {
+    await service.waitForIdle();
+    database.close();
+  }
+});
+
+test("replay chat validates frame-bound discussion instead of clamping it", async () => {
+  const { database, service } = fixture();
+  try {
+    const created = await service.createGame();
+    await assert.rejects(
+      service.replayChat({
+        gameId: created.game.id,
+        message: "越界了吗？",
+        frameIndex: 1,
+      }),
+      (error: unknown) =>
+        error instanceof ServiceError &&
+        error.code === "REPLAY_FRAME_OUT_OF_RANGE" &&
+        error.statusCode === 422,
+    );
+    await assert.rejects(
+      service.replayChat({
+        gameId: created.game.id,
+        message: "历史消息也不能越界。",
+        frameIndex: 0,
+        recentDiscussion: [
+          { role: "user", content: "伪造未来帧", frameIndex: 8 },
+        ],
+      }),
+      (error: unknown) =>
+        error instanceof ServiceError &&
+        error.code === "INVALID_REPLAY_DISCUSSION",
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("replay chat rejects a reply when the authoritative mainline changes in flight", async () => {
+  class DeferredReplayProvider extends FakeProvider {
+    private resolver:
+      | ((value: {
+          content: string;
+          expression: "thinking";
+          usedFallback: boolean;
+        }) => void)
+      | undefined;
+
+    override generateReplayChatReply(): Promise<{
+      content: string;
+      expression: "thinking";
+      usedFallback: boolean;
+    }> {
+      return new Promise((resolve) => {
+        this.resolver = resolve;
+      });
+    }
+
+    resolveReplay(): void {
+      if (!this.resolver) throw new Error("No pending replay reply");
+      this.resolver({
+        content: "这条回复绑定的是旧复盘帧。",
+        expression: "thinking",
+        usedFallback: false,
+      });
+    }
+  }
+
+  const provider = new DeferredReplayProvider();
+  const { database, service } = fixture(provider);
+  try {
+    const created = await service.createGame();
+    const pending = service.replayChat({
+      gameId: created.game.id,
+      message: "先看初始位置。",
+      frameIndex: 0,
+    });
+    await service.submitMove({
+      gameId: created.game.id,
+      move: "h2e2",
+      expectedBoardVersion: 0,
+    });
+    provider.resolveReplay();
+    await assert.rejects(
+      pending,
+      (error: unknown) =>
+        error instanceof ServiceError &&
+        error.code === "REPLAY_FRAME_CHANGED" &&
+        error.statusCode === 409,
+    );
+  } finally {
+    await service.waitForIdle();
     database.close();
   }
 });

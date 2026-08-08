@@ -18,6 +18,7 @@ export {
   type AiSelection,
   type CandidateEvaluation,
   type ChallengeContext,
+  type EngineGuidanceLine,
   type HumanStyle,
   type PlayingPlan,
 } from "./ai.ts";

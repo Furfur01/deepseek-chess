@@ -48,8 +48,31 @@ interface UnknownPlayer {
     context: {
       state: ChallengeState;
       recoveryProgress?: number;
+      openingCandidates?: Array<{ move: string; weight: number }>;
+      engineGuidance?: Array<{
+        move: string;
+        rank: number;
+        scoreCp?: number;
+        mate?: number;
+        pv?: string[];
+      }>;
     },
   ) => UnknownSelection | null | Promise<UnknownSelection | null>;
+}
+
+type CorePlayingPlan = "center-attack" | "king-safety" | "trade-pieces";
+
+function corePlayingPlan(plan: string): CorePlayingPlan {
+  if (
+    plan === "center-attack" ||
+    plan === "king-safety" ||
+    plan === "trade-pieces"
+  ) {
+    return plan;
+  }
+  if (/(护将|将帅|安全|反击)/u.test(plan)) return "king-safety";
+  if (/(兑子|简化|子力|回吃|优势)/u.test(plan)) return "trade-pieces";
+  return "center-attack";
 }
 
 function readFen(game: UnknownGame): string {
@@ -139,7 +162,7 @@ export class XiangqiGameCoreAdapter implements GameCorePort {
     const game = this.gameWithHistory(fen, context);
     let player = this.players.get(context.gameId);
     if (!player) {
-      player = new this.Player();
+      player = new this.Player({ initialPlan: corePlayingPlan(context.plan) });
       this.players.set(context.gameId, player);
     }
     const selected = await player.selectMove(game, {
@@ -149,6 +172,9 @@ export class XiangqiGameCoreAdapter implements GameCorePort {
         : {}),
       ...(context.openingCandidates?.length
         ? { openingCandidates: context.openingCandidates }
+        : {}),
+      ...(context.engineGuidance?.length
+        ? { engineGuidance: context.engineGuidance }
         : {}),
     });
     if (!selected) return null;

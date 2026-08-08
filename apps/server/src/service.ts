@@ -16,20 +16,30 @@ import {
   type Color,
   type CompanionProviderPort,
   type CoreMoveResult,
+  type EngineGuidanceLine,
   type GameCorePort,
   type GameEvent,
+  type GameArchiveSummary,
   type MemoryRecord,
   type OpeningImportRecord,
   type PersistedGame,
   type PersistedMessage,
   type PersistedMove,
+  type PikafishConfig,
+  type PikafishGuidePort,
   type PositionEvaluatorPort,
   type ProviderCredentialStatus,
   type ProviderCredentialStorePort,
   type ProviderModelCatalogPort,
   type ProviderConfig,
+  type ReplayChatReply,
+  type ReplayChatReplyInput,
+  type ReplayDiscussionMessage,
+  type ReplayFrameContext,
+  type ReplayVerifiedMove,
   type RoundReplyInput,
 } from "./types.ts";
+import { validatePikafishConfig } from "./pikafish-config.ts";
 import {
   normalizeProviderBaseUrl,
   OpenAICompatibleModelCatalog,
@@ -193,6 +203,20 @@ function toGameEvent(move: PersistedMove): GameEvent {
   };
 }
 
+function toReplayVerifiedMove(move: PersistedMove): ReplayVerifiedMove {
+  return {
+    boardVersion: move.boardVersion,
+    actor: move.actor,
+    iccs: move.iccs,
+    notation: move.notation,
+    beforeFen: move.beforeFen,
+    afterFen: move.afterFen,
+    phase: move.phase,
+    tags: [...move.tags],
+    ...(move.reason ? { reason: move.reason } : {}),
+  };
+}
+
 function updatePlan(
   current: string,
   move: CoreMoveResult,
@@ -282,6 +306,7 @@ export class CompanionService {
   private readonly core: GameCorePort;
   private readonly provider: CompanionProviderPort;
   private readonly evaluator?: PositionEvaluatorPort;
+  private readonly pikafishGuide?: PikafishGuidePort;
   private readonly credentialStore: ProviderCredentialStorePort;
   private readonly modelCatalog: ProviderModelCatalogPort;
   private readonly events: GameEventBus;
@@ -294,6 +319,7 @@ export class CompanionService {
     core: GameCorePort;
     provider: CompanionProviderPort;
     evaluator?: PositionEvaluatorPort;
+    pikafishGuide?: PikafishGuidePort;
     credentialStore?: ProviderCredentialStorePort;
     modelCatalog?: ProviderModelCatalogPort;
     events: GameEventBus;
@@ -303,6 +329,7 @@ export class CompanionService {
     this.core = input.core;
     this.provider = input.provider;
     this.evaluator = input.evaluator;
+    this.pikafishGuide = input.pikafishGuide;
     const configuredBaseUrl = input.database.getProviderConfig().baseUrl;
     this.credentialStore =
       input.credentialStore ??
@@ -373,6 +400,10 @@ export class CompanionService {
   latestGame(): GameView | null {
     const game = this.database.getLatestGame();
     return game ? this.view(game.id) : null;
+  }
+
+  listGames(limit = 30): GameArchiveSummary[] {
+    return this.database.listGames(limit);
   }
 
   view(id: string): GameView {
@@ -478,6 +509,7 @@ export class CompanionService {
           boardVersion: userRecorded.game.boardVersion,
           payload: { expression: "thinking" },
         });
+        const engineGuidance = await this.guideCompanionMove(userRecorded.game);
         const selection = await this.core.selectCompanionMove(
           userRecorded.game.fen,
           {
@@ -492,6 +524,7 @@ export class CompanionService {
             openingCandidates: this.database.openingCandidates(
               userRecorded.game.fen,
             ),
+            ...(engineGuidance?.length ? { engineGuidance } : {}),
           },
         );
         if (!selection) throw new Error("CORE_NO_MOVE");
@@ -665,6 +698,88 @@ export class CompanionService {
       companionMessage,
       usedFallback: generated.usedFallback,
       stale,
+    };
+  }
+
+  async replayChat(input: {
+    gameId: string;
+    message: unknown;
+    frameIndex: unknown;
+    recentDiscussion?: unknown;
+  }): Promise<ReplayChatReply> {
+    if (typeof input.message !== "string") {
+      throw new ServiceError(
+        400,
+        "INVALID_REPLAY_CHAT_MESSAGE",
+        "message must be a string",
+      );
+    }
+    const message = input.message.trim();
+    if (!message || message.length > 1000) {
+      throw new ServiceError(
+        400,
+        "INVALID_REPLAY_CHAT_MESSAGE",
+        "Message must contain 1 to 1000 characters",
+      );
+    }
+    if (!Number.isInteger(input.frameIndex)) {
+      throw new ServiceError(
+        400,
+        "INVALID_REPLAY_FRAME",
+        "frameIndex must be an integer",
+      );
+    }
+
+    const frame = this.replayFrame(input.gameId, input.frameIndex as number);
+    const recentDiscussion = this.validateReplayDiscussion(
+      input.recentDiscussion ?? [],
+      frame.totalFrames,
+    );
+    const providerInput: ReplayChatReplyInput = {
+      message,
+      frame,
+      recentDiscussion,
+      memories: this.database.listMemories({ limit: 8 }),
+      relationshipSummary: this.database.getRelationshipSummary().summary,
+    };
+    // Replay chat never blocks the authoritative board and the browser cancels
+    // it on every frame change, so respect the timeout chosen in settings.
+    const generated = await this.provider.generateReplayChatReply(
+      providerInput,
+      this.database.getProviderConfig(),
+    );
+
+    // A current game can change in another tab while the model is replying.
+    // Never return text that is no longer bound to the requested mainline frame.
+    const currentFrame = this.replayFrame(input.gameId, frame.frameIndex);
+    if (
+      currentFrame.totalFrames !== frame.totalFrames ||
+      currentFrame.boardVersion !== frame.boardVersion ||
+      currentFrame.fen !== frame.fen ||
+      currentFrame.gameStatus !== frame.gameStatus ||
+      JSON.stringify(currentFrame.outcome) !== JSON.stringify(frame.outcome) ||
+      currentFrame.currentMove?.boardVersion !== frame.currentMove?.boardVersion ||
+      currentFrame.currentMove?.iccs !== frame.currentMove?.iccs ||
+      currentFrame.visibleMessages.map((message) => message.id).join("\u0000") !==
+        frame.visibleMessages.map((message) => message.id).join("\u0000")
+    ) {
+      throw new ServiceError(
+        409,
+        "REPLAY_FRAME_CHANGED",
+        "The replay frame changed while DS was replying; reload the replay",
+      );
+    }
+
+    return {
+      gameId: frame.gameId,
+      frameIndex: frame.frameIndex,
+      totalFrames: frame.totalFrames,
+      boardVersion: frame.boardVersion,
+      fen: frame.fen,
+      turn: frame.turn,
+      content: generated.content,
+      expression: generated.expression,
+      usedFallback: generated.usedFallback,
     };
   }
 
@@ -983,6 +1098,19 @@ export class CompanionService {
     return this.database.getProviderConfig();
   }
 
+  pikafishConfig(): PikafishConfig {
+    return this.database.getPikafishConfig();
+  }
+
+  pikafishRuntimeStatus(): { state: string; available: boolean } {
+    return this.pikafishGuide?.status
+      ? {
+          state: this.pikafishGuide.status.state,
+          available: this.pikafishGuide.status.available,
+        }
+      : { state: "unavailable", available: false };
+  }
+
   providerCredentialStatus(): ProviderCredentialStatus {
     return this.credentialStore.status(this.database.getProviderConfig().baseUrl);
   }
@@ -1132,9 +1260,39 @@ export class CompanionService {
     return stored;
   }
 
+  setPikafishConfig(value: unknown): PikafishConfig {
+    let config: PikafishConfig;
+    try {
+      config = validatePikafishConfig(value);
+    } catch (error) {
+      const code =
+        error instanceof Error ? error.message : "INVALID_PIKAFISH_CONFIG";
+      throw new ServiceError(400, code, "Pikafish settings are invalid");
+    }
+    const stored = this.database.setPikafishConfig(config);
+    this.events.publish({
+      type: "settings.changed",
+      gameId: null,
+      boardVersion: 0,
+      payload: { pikafish: stored },
+    });
+    return stored;
+  }
+
   async clearAllData(): Promise<void> {
     this.database.clearAllData();
     await this.credentialStore.clear();
+    this.events.publish({
+      type: "settings.changed",
+      gameId: null,
+      boardVersion: 0,
+      payload: {
+        reset: true,
+        provider: this.database.getProviderConfig(),
+        companion: this.companionSettings(),
+        pikafish: this.database.getPikafishConfig(),
+      },
+    });
   }
 
   async waitForIdle(): Promise<void> {
@@ -1145,9 +1303,75 @@ export class CompanionService {
     return this.database.getConsiderateMode(this.defaultConsiderateMode);
   }
 
+  private async guideCompanionMove(
+    game: PersistedGame,
+  ): Promise<EngineGuidanceLine[] | undefined> {
+    const config = this.database.getPikafishConfig();
+    if (!config.enabled || !this.pikafishGuide) return undefined;
+
+    let rawGuidance: EngineGuidanceLine[] | null;
+    try {
+      rawGuidance = await this.pikafishGuide.analyze(game.fen, config);
+    } catch {
+      return undefined;
+    }
+    if (!rawGuidance?.length) return undefined;
+
+    const rootLegalMoves = new Set(
+      this.core.inspect(game.fen, this.coreHistory(game)).legalMoves,
+    );
+    const seen = new Set<string>();
+    const verified: EngineGuidanceLine[] = [];
+    for (const line of rawGuidance) {
+      const move = line.move.trim().toLowerCase();
+      if (
+        !Number.isInteger(line.rank) ||
+        line.rank < 1 ||
+        !/^[a-i][0-9][a-i][0-9]$/u.test(move) ||
+        !rootLegalMoves.has(move) ||
+        seen.has(move)
+      ) {
+        continue;
+      }
+      const candidatePv = (line.pv?.length ? line.pv : [move])
+        .slice(0, config.guidePlies)
+        .map((iccs) => iccs.trim().toLowerCase());
+      if (candidatePv[0] !== move) continue;
+
+      let replayFen = game.fen;
+      const verifiedPv: string[] = [];
+      for (const iccs of candidatePv) {
+        if (!/^[a-i][0-9][a-i][0-9]$/u.test(iccs)) break;
+        try {
+          const replayed = this.core.applyMove(replayFen, iccs);
+          replayFen = replayed.fen;
+          verifiedPv.push(iccs);
+        } catch {
+          break;
+        }
+      }
+      if (verifiedPv[0] !== move) continue;
+      seen.add(move);
+      verified.push({
+        move,
+        rank: line.rank,
+        ...(typeof line.scoreCp === "number" && Number.isFinite(line.scoreCp)
+          ? { scoreCp: line.scoreCp }
+          : {}),
+        ...(typeof line.mate === "number" && Number.isFinite(line.mate)
+          ? { mate: line.mate }
+          : {}),
+        pv: verifiedPv,
+      });
+    }
+
+    return verified.length > 0 ? verified : undefined;
+  }
+
   private async playCompanionOpening(game: PersistedGame): Promise<PersistedGame> {
     try {
       return await this.withGameLock(game.id, async () => {
+        const engineGuidance = await this.guideCompanionMove(game);
         const selection = await this.core.selectCompanionMove(game.fen, {
           gameId: game.id,
           initialFen: game.initialFen,
@@ -1156,6 +1380,7 @@ export class CompanionService {
           recoveryProgress: game.recoveryProgress,
           plan: game.companionPlan,
           openingCandidates: this.database.openingCandidates(game.fen),
+          ...(engineGuidance?.length ? { engineGuidance } : {}),
         });
         if (!selection) return game;
         const moved = this.core.applyMove(
@@ -1343,6 +1568,96 @@ export class CompanionService {
     const game = this.database.getGame(id);
     if (!game) throw new ServiceError(404, "GAME_NOT_FOUND", "Game not found");
     return game;
+  }
+
+  private replayFrame(gameId: string, frameIndex: number): ReplayFrameContext {
+    const game = this.requireGame(gameId);
+    const moves = this.database.listMoves(gameId);
+    const totalFrames = moves.length;
+    if (frameIndex < 0 || frameIndex > totalFrames) {
+      throw new ServiceError(
+        422,
+        "REPLAY_FRAME_OUT_OF_RANGE",
+        `frameIndex must be between 0 and ${totalFrames}`,
+      );
+    }
+
+    const current = frameIndex > 0 ? moves[frameIndex - 1] : undefined;
+    const previous = frameIndex > 1 ? moves[frameIndex - 2] : undefined;
+    const fen = current?.afterFen ?? game.initialFen;
+    const boardVersion =
+      frameIndex === totalFrames
+        ? game.boardVersion
+        : (current?.boardVersion ?? 0);
+    const prefix = moves.slice(0, frameIndex);
+    const position = this.core.inspect(fen, this.coreHistory(game, prefix));
+    const visibleMessages = this.database.listMessagesThroughVersion(
+      gameId,
+      boardVersion,
+      30,
+    );
+
+    return {
+      gameId,
+      frameIndex,
+      totalFrames,
+      boardVersion,
+      fen,
+      turn: position.turn,
+      phase: position.phase,
+      gameStatus: frameIndex === totalFrames ? game.status : "active",
+      positionStatus: position.status,
+      outcome: frameIndex === totalFrames ? game.outcome : null,
+      currentMove: current ? toReplayVerifiedMove(current) : null,
+      previousMove: previous ? toReplayVerifiedMove(previous) : null,
+      visibleMessages,
+    };
+  }
+
+  private validateReplayDiscussion(
+    value: unknown,
+    totalFrames: number,
+  ): ReplayDiscussionMessage[] {
+    if (!Array.isArray(value) || value.length > 12) {
+      throw new ServiceError(
+        400,
+        "INVALID_REPLAY_DISCUSSION",
+        "recentDiscussion must contain at most 12 messages",
+      );
+    }
+    return value.map((candidate) => {
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+        throw new ServiceError(
+          400,
+          "INVALID_REPLAY_DISCUSSION",
+          "Each replay discussion item must be an object",
+        );
+      }
+      const item = candidate as Record<string, unknown>;
+      if (
+        Object.keys(item).some(
+          (key) => !["role", "content", "frameIndex"].includes(key),
+        ) ||
+        (item.role !== "user" && item.role !== "companion") ||
+        typeof item.content !== "string" ||
+        !item.content.trim() ||
+        item.content.length > 1000 ||
+        !Number.isInteger(item.frameIndex) ||
+        (item.frameIndex as number) < 0 ||
+        (item.frameIndex as number) > totalFrames
+      ) {
+        throw new ServiceError(
+          400,
+          "INVALID_REPLAY_DISCUSSION",
+          "Replay discussion items require role, content, and an in-range frameIndex",
+        );
+      }
+      return {
+        role: item.role,
+        content: item.content.trim(),
+        frameIndex: item.frameIndex as number,
+      };
+    });
   }
 
   private coreHistory(

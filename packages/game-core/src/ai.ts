@@ -30,12 +30,23 @@ export interface ChallengeContext {
   recoveryProgress?: number;
   /** Locally imported, legality-checked human opening frequencies. */
   openingCandidates?: readonly BookMove[];
+  /** MultiPV root choices supplied by a bounded external analysis engine. */
+  engineGuidance?: readonly EngineGuidanceLine[];
+}
+
+export interface EngineGuidanceLine {
+  move: string;
+  rank: number;
+  scoreCp?: number;
+  mate?: number;
+  pv?: readonly string[];
 }
 
 export interface CandidateEvaluation {
   move: LegalMove;
   score: number;
   risk: number;
+  immediateRecaptureRisk?: number;
   reasons: string[];
 }
 
@@ -43,7 +54,7 @@ export interface AiSelection {
   move: LegalMove;
   plan: PlayingPlan;
   challengeState: ChallengeState;
-  source: "opening-book" | "bounded-search";
+  source: "opening-book" | "bounded-search" | "engine-guided";
   score: number;
   risk: number;
   considered: number;
@@ -102,6 +113,26 @@ const OPENING_BOOK: Readonly<Record<string, readonly BookMove[]>> = {
   ],
 };
 
+/**
+ * Sensible development moves used when the player leaves the small exact-prefix
+ * book. This keeps an unfamiliar first move from turning the opening into a
+ * shallow capture contest while still preserving weighted variety.
+ */
+const GENERIC_OPENING_BOOK: Readonly<Record<Color, readonly BookMove[]>> = {
+  red: [
+    { move: "h2e2", weight: 34 },
+    { move: "b2e2", weight: 22 },
+    { move: "b0c2", weight: 22 },
+    { move: "h0g2", weight: 22 },
+  ],
+  black: [
+    { move: "h7e7", weight: 34 },
+    { move: "b7e7", weight: 22 },
+    { move: "b9c7", weight: 22 },
+    { move: "h9g7", weight: 22 },
+  ],
+};
+
 let openingPositions: ReadonlyMap<string, readonly BookMove[]> | null = null;
 
 function fenPositionKey(fen: string): string {
@@ -132,6 +163,19 @@ function bookByPosition(): ReadonlyMap<string, readonly BookMove[]> {
 
 function clamp(value: number, minimum: number, maximum: number): number {
   return Math.max(minimum, Math.min(maximum, value));
+}
+
+function guidanceScore(line: EngineGuidanceLine): number {
+  if (typeof line.mate === "number" && Number.isFinite(line.mate)) {
+    const distancePenalty = Math.min(99, Math.abs(line.mate)) * 500;
+    return line.mate > 0
+      ? 100_000 - distancePenalty
+      : -100_000 + distancePenalty;
+  }
+  if (typeof line.scoreCp === "number" && Number.isFinite(line.scoreCp)) {
+    return clamp(line.scoreCp, -10_000, 10_000);
+  }
+  return -Math.max(1, line.rank) * 45;
 }
 
 function weightedPick<T>(
@@ -223,24 +267,106 @@ export class BoundedRationalPlayer {
       return null;
     }
 
-    const bookSelection = this.#selectBookMove(game, legal, challenge);
+    const verifiedGuidance = (challenge.engineGuidance ?? [])
+      .filter(
+        (line, index, lines) =>
+          Number.isInteger(line.rank) &&
+          line.rank > 0 &&
+          lines.findIndex((candidate) => candidate.move === line.move) === index,
+      )
+      .map((line) => ({
+        line,
+        move: legal.find((candidate) => candidate.iccs === line.move),
+        guideScore: guidanceScore(line),
+      }))
+      .filter(
+        (
+          item,
+        ): item is {
+          line: EngineGuidanceLine;
+          move: LegalMove;
+          guideScore: number;
+        } => Boolean(item.move),
+      );
+    const bestGuideScore = Math.max(
+      Number.NEGATIVE_INFINITY,
+      ...verifiedGuidance.map((item) => item.guideScore),
+    );
+    const guideSafetyBand =
+      challenge.state === "encouraging"
+        ? 300
+        : challenge.state === "recovery"
+          ? 220
+          : 160;
+    const safeGuidance = verifiedGuidance.filter(
+      (item) => bestGuideScore - item.guideScore <= guideSafetyBand,
+    );
+    // A single PV would effectively turn the engine's bestmove into a command.
+    // MultiPV only becomes authoritative enough to shape DS's choice when at
+    // least two independently legal, reasonably close root moves survive.
+    const activeGuidance = safeGuidance.length >= 2 ? safeGuidance : null;
+
+    const bookSelection = activeGuidance
+      ? null
+      : this.#selectBookMove(game, legal, challenge);
     if (bookSelection) {
       this.#advancePlan();
       return bookSelection;
     }
 
     const attention = this.#attentionBudget(challenge);
-    const consideredMoves = this.#limitedAttention(game, legal, attention);
+    const consideredMoves = activeGuidance
+      ? activeGuidance.map((item) => item.move)
+      : this.#limitedAttention(game, legal, attention);
+    const guideByMove = new Map(
+      activeGuidance?.map((item) => [item.move.iccs, item] as const) ?? [],
+    );
     const evaluations = consideredMoves.map((move) =>
       this.#evaluate(game, move, challenge),
     );
+    if (activeGuidance) {
+      const engineInfluence =
+        challenge.state === "encouraging"
+          ? 0.2
+          : challenge.state === "recovery"
+            ? 0.28
+            : 0.36;
+      for (const evaluation of evaluations) {
+        const guidance = guideByMove.get(evaluation.move.iccs);
+        if (!guidance) {
+          continue;
+        }
+        const loss = Math.max(0, bestGuideScore - guidance.guideScore);
+        evaluation.score -= loss * engineInfluence;
+        const guidedPlies = Math.max(1, guidance.line.pv?.length ?? 1);
+        evaluation.reasons.push(`参考了 ${guidedPlies} 个半回合的后续变化`);
+      }
+    }
     evaluations.sort((a, b) => b.score - a.score);
+
+    // A little greed is part of the character, but an immediately recapturable
+    // cannon-for-horse (or rook-for-cannon) exchange is not a believable lapse
+    // when the recapture is local and obvious. Long-range rook/cannon threats
+    // can still slip through according to remoteThreatBlindness.
+    const tacticallyPlausible = evaluations.filter((entry) => {
+      const movingValue = PIECE_VALUE[entry.move.piece.type];
+      const capturedValue = entry.move.captured
+        ? PIECE_VALUE[entry.move.captured.type]
+        : 0;
+      const obviousLosingExchange =
+        !entry.move.givesCheck &&
+        (entry.immediateRecaptureRisk ?? 0) >= movingValue * 0.9 &&
+        capturedValue < movingValue;
+      return !obviousLosingExchange;
+    });
+    const rankedPool =
+      tacticallyPlausible.length > 0 ? tacticallyPlausible : evaluations;
 
     // Even in encouraging mode DS 娘 chooses among plausible moves rather than
     // intentionally selecting the worst legal move.
     const keepFraction = challenge.state === "normal" ? 0.58 : 0.76;
-    const eligibleCount = Math.max(1, Math.ceil(evaluations.length * keepFraction));
-    const eligible = evaluations.slice(0, eligibleCount);
+    const eligibleCount = Math.max(1, Math.ceil(rankedPool.length * keepFraction));
+    const eligible = rankedPool.slice(0, eligibleCount);
     const temperature =
       challenge.state === "normal"
         ? 0.72
@@ -259,7 +385,7 @@ export class BoundedRationalPlayer {
       move: selected.move,
       plan: this.#plan,
       challengeState: challenge.state,
-      source: "bounded-search",
+      source: activeGuidance ? "engine-guided" : "bounded-search",
       score: selected.score,
       risk: selected.risk,
       considered: evaluations.length,
@@ -282,8 +408,9 @@ export class BoundedRationalPlayer {
       learnedEntries && learnedEntries.length > 0
         ? learnedEntries
         : game.history().length > 0
-          ? OPENING_BOOK[openingKey(game)]
-          : bookByPosition().get(fenPositionKey(game.fen()));
+          ? OPENING_BOOK[openingKey(game)] ?? GENERIC_OPENING_BOOK[game.turn]
+          : bookByPosition().get(fenPositionKey(game.fen())) ??
+            GENERIC_OPENING_BOOK[game.turn];
     if (!entries) {
       return null;
     }
@@ -381,6 +508,7 @@ export class BoundedRationalPlayer {
           : 1;
     let score = this.#random() * 22;
     let risk = 0;
+    let immediateRecaptureRisk = 0;
 
     if (move.captured) {
       const gain = PIECE_VALUE[move.captured.type] * this.style.greed;
@@ -393,10 +521,19 @@ export class BoundedRationalPlayer {
     }
 
     const advance = Math.max(0, forwardProgress(move, move.piece.color));
-    score += advance * 18 * this.style.aggression * pressureFactor;
+    const boundedAdvance = Math.min(
+      advance,
+      move.piece.type === "pawn" ? 1 : 2,
+    );
+    const advanceBonus =
+      boundedAdvance * 18 * this.style.aggression * pressureFactor;
+    score += advanceBonus;
+    let survivalDependentBonus = advanceBonus;
     const centrality = 4 - Math.abs(move.to.col - 4);
     if (this.#plan === "center-attack") {
-      score += Math.max(0, centrality) * 14 * pressureFactor;
+      const centerBonus = Math.max(0, centrality) * 14 * pressureFactor;
+      score += centerBonus;
+      survivalDependentBonus += centerBonus;
       if (centrality >= 3) {
         reasons.push("继续压中路");
       }
@@ -429,7 +566,12 @@ export class BoundedRationalPlayer {
       let worstPenalty = 0;
       let discountedRemoteThreat = false;
       for (const reply of recaptures) {
-        let penalty = PIECE_VALUE[move.piece.type] * 0.82;
+        const movingValue = PIECE_VALUE[move.piece.type];
+        const capturedValue = move.captured
+          ? PIECE_VALUE[move.captured.type]
+          : 0;
+        let penalty =
+          movingValue * 1.08 + Math.max(0, movingValue - capturedValue) * 0.75;
         const longRange =
           (reply.piece.type === "rook" || reply.piece.type === "cannon") &&
           distance(reply.from, reply.to) >= 5;
@@ -439,8 +581,10 @@ export class BoundedRationalPlayer {
         }
         worstPenalty = Math.max(worstPenalty, penalty);
       }
+      immediateRecaptureRisk = worstPenalty;
       risk += worstPenalty;
       score -= worstPenalty;
+      score -= survivalDependentBonus;
       reasons.push(discountedRemoteThreat ? "没完全看清远端车炮" : "权衡了被吃风险");
     }
 
@@ -455,7 +599,7 @@ export class BoundedRationalPlayer {
       score -= enemyForcing === 0 ? 0 : 35;
       score += risk * 0.12;
     }
-    return { move, score, risk, reasons };
+    return { move, score, risk, immediateRecaptureRisk, reasons };
   }
 
   #advancePlan(): void {

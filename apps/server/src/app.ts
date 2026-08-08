@@ -14,6 +14,7 @@ import {
   type CompanionProviderPort,
   type GameCorePort,
   type MemoryRecord,
+  type PikafishGuidePort,
   type PositionEvaluatorPort,
   type ProviderCredentialStorePort,
   type ProviderModelCatalogPort,
@@ -77,6 +78,7 @@ export interface AppDependencies {
   core: GameCorePort;
   provider?: CompanionProviderPort;
   evaluator?: PositionEvaluatorPort;
+  pikafishGuide?: PikafishGuidePort;
   credentialStore?: ProviderCredentialStorePort;
   modelCatalog?: ProviderModelCatalogPort;
   events?: GameEventBus;
@@ -118,6 +120,7 @@ export async function createApp(
     core: dependencies.core,
     provider,
     evaluator: dependencies.evaluator,
+    pikafishGuide: dependencies.pikafishGuide,
     credentialStore,
     modelCatalog,
     events,
@@ -250,6 +253,19 @@ export async function createApp(
     return sendCreated(reply, await service.createGame({ userColor, initialFen }));
   });
 
+  app.get("/api/games", async (request) => {
+    const query = request.query as { limit?: string };
+    const limit = query.limit === undefined ? 30 : Number(query.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      throw new ServiceError(
+        400,
+        "INVALID_LIMIT",
+        "limit must be an integer between 1 and 50",
+      );
+    }
+    return { games: service.listGames(limit) };
+  });
+
   app.get("/api/games/latest", async () => {
     const value = service.latestGame();
     if (!value) throw new ServiceError(404, "GAME_NOT_FOUND", "No saved game exists");
@@ -296,6 +312,27 @@ export async function createApp(
     return service.chat({
       gameId: gameIdParam(request),
       message: body.message,
+    });
+  });
+
+  app.post("/api/games/:gameId/replay/chat", async (request) => {
+    const body = objectBody(request);
+    const allowed = new Set(["message", "frameIndex", "recentDiscussion"]);
+    const unexpected = Object.keys(body).filter((key) => !allowed.has(key));
+    if (unexpected.length > 0) {
+      throw new ServiceError(
+        400,
+        unexpected.includes("fen")
+          ? "REPLAY_FEN_NOT_ACCEPTED"
+          : "INVALID_REPLAY_CHAT_FIELD",
+        "Replay board context is derived by the server; do not send board fields",
+      );
+    }
+    return service.replayChat({
+      gameId: gameIdParam(request),
+      message: body.message,
+      frameIndex: body.frameIndex,
+      recentDiscussion: body.recentDiscussion,
     });
   });
 
@@ -466,6 +503,16 @@ export async function createApp(
 
   app.put("/api/settings/provider", async (request) =>
     service.setProviderConfig(objectBody(request)),
+  );
+
+  app.get("/api/settings/pikafish", async () => service.pikafishConfig());
+
+  app.get("/api/settings/pikafish/status", async () =>
+    service.pikafishRuntimeStatus(),
+  );
+
+  app.put("/api/settings/pikafish", async (request) =>
+    service.setPikafishConfig(objectBody(request)),
   );
 
   app.get("/api/settings/provider/credential", async () =>

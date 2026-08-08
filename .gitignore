@@ -10,5 +10,6 @@ output/playwright/
 *.log
 apps/server/data/
 data/
+engines/
 .DS_Store
 Thumbs.db

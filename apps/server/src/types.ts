@@ -43,6 +43,15 @@ export interface ProviderConfig {
   timeoutMs: number;
 }
 
+export interface PikafishConfig {
+  enabled: boolean;
+  threads: number;
+  hashMb: number;
+  moveTimeMs: number;
+  multiPv: number;
+  guidePlies: number;
+}
+
 export type ProviderCredentialSource = "local-file" | "environment" | "none";
 
 export interface ProviderCredentialStatus {
@@ -127,12 +136,34 @@ export interface OpeningCandidate {
   weight: number;
 }
 
+export interface EngineGuidanceLine {
+  move: string;
+  rank: number;
+  scoreCp?: number;
+  mate?: number;
+  pv?: string[];
+}
+
+export interface PikafishGuidePort {
+  analyze(
+    fen: string,
+    config: PikafishConfig,
+    signal?: AbortSignal,
+  ): Promise<EngineGuidanceLine[] | null>;
+  readonly status?: {
+    state: string;
+    available: boolean;
+  };
+  close?(): Promise<void> | void;
+}
+
 export interface CompanionMoveContext extends CoreHistoryContext {
   gameId: string;
   challengeState: ChallengeState;
   recoveryProgress: number;
   plan: string;
   openingCandidates?: OpeningCandidate[];
+  engineGuidance?: EngineGuidanceLine[];
 }
 
 export interface GameCorePort {
@@ -165,6 +196,18 @@ export interface PersistedGame {
   undoCount: number;
   distressSignalCount: number;
   recoveryProgress: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GameArchiveSummary {
+  id: string;
+  status: PersistedGame["status"];
+  userColor: Color;
+  coreStatus: CoreStatus;
+  outcome: Record<string, unknown> | null;
+  moveCount: number;
+  lastMoveNotation: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -277,6 +320,60 @@ export interface ChatReplyInput {
   relationshipSummary: string;
 }
 
+export interface ReplayDiscussionMessage {
+  role: "user" | "companion";
+  content: string;
+  frameIndex: number;
+}
+
+export interface ReplayVerifiedMove {
+  boardVersion: number;
+  actor: "user" | "companion";
+  iccs: string;
+  notation: string;
+  beforeFen: string;
+  afterFen: string;
+  phase: GamePhase;
+  tags: string[];
+  reason?: string;
+}
+
+export interface ReplayFrameContext {
+  gameId: string;
+  frameIndex: number;
+  totalFrames: number;
+  boardVersion: number;
+  fen: string;
+  turn: Color;
+  phase: GamePhase;
+  gameStatus: PersistedGame["status"];
+  positionStatus: CoreStatus;
+  outcome: Record<string, unknown> | null;
+  currentMove: ReplayVerifiedMove | null;
+  previousMove: ReplayVerifiedMove | null;
+  visibleMessages: PersistedMessage[];
+}
+
+export interface ReplayChatReplyInput {
+  message: string;
+  frame: ReplayFrameContext;
+  recentDiscussion: ReplayDiscussionMessage[];
+  memories: MemoryRecord[];
+  relationshipSummary: string;
+}
+
+export interface ReplayChatReply {
+  gameId: string;
+  frameIndex: number;
+  totalFrames: number;
+  boardVersion: number;
+  fen: string;
+  turn: Color;
+  content: string;
+  expression: Expression;
+  usedFallback: boolean;
+}
+
 export interface CompanionProviderPort {
   generateRoundReply(
     input: RoundReplyInput,
@@ -284,6 +381,14 @@ export interface CompanionProviderPort {
   ): Promise<{ reply: CompanionReply; usedFallback: boolean }>;
   generateChatReply(
     input: ChatReplyInput,
+    config: ProviderConfig,
+  ): Promise<{
+    content: string;
+    expression: Expression;
+    usedFallback: boolean;
+  }>;
+  generateReplayChatReply(
+    input: ReplayChatReplyInput,
     config: ProviderConfig,
   ): Promise<{
     content: string;
@@ -305,4 +410,13 @@ export const DEFAULT_PROVIDER_CONFIG: ProviderConfig = Object.freeze({
   baseUrl: "https://api.deepseek.com",
   model: "deepseek-v4-flash",
   timeoutMs: 1800,
+});
+
+export const DEFAULT_PIKAFISH_CONFIG: PikafishConfig = Object.freeze({
+  enabled: true,
+  threads: 2,
+  hashMb: 128,
+  moveTimeMs: 500,
+  multiPv: 4,
+  guidePlies: 6,
 });
