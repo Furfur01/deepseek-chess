@@ -1,8 +1,63 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useEffect, useId, useReducer, useRef, useState } from "react";
+import {
+  createReasoningDisclosureState,
+  reduceReasoningDisclosure,
+} from "../chat-stream";
 import type { GameSnapshot, TimelineMessage } from "../types";
 import { CompanionPortrait } from "./CompanionPortrait";
 
-function MessageBubble({ message }: { message: TimelineMessage }) {
+const CHAT_BOTTOM_PROXIMITY_PX = 48;
+
+type ChatScrollMetrics = Pick<HTMLElement, "scrollTop" | "scrollHeight" | "clientHeight">;
+
+export function isNearChatBottom(
+  { scrollTop, scrollHeight, clientHeight }: ChatScrollMetrics,
+  proximity = CHAT_BOTTOM_PROXIMITY_PX,
+) {
+  return scrollHeight - clientHeight - scrollTop <= proximity;
+}
+
+function ReasoningPanel({ text, streaming }: { text: string; streaming: boolean }) {
+  const contentId = useId();
+  const [disclosure, dispatch] = useReducer(
+    reduceReasoningDisclosure,
+    streaming,
+    createReasoningDisclosureState,
+  );
+
+  useEffect(() => {
+    dispatch({ type: "streaming.changed", streaming });
+  }, [streaming]);
+
+  return (
+    <section className={`reasoning-panel${streaming ? " is-streaming" : ""}`}>
+      <button
+        type="button"
+        aria-expanded={disclosure.expanded}
+        aria-controls={contentId}
+        onClick={() => dispatch({ type: "toggle" })}
+      >
+        <span><i aria-hidden="true">◌</i>脑内想法 · 模型草稿</span>
+        <small>{streaming ? "思绪流动中" : disclosure.expanded ? "收起" : "展开"}</small>
+      </button>
+      {disclosure.expanded ? (
+        <div
+          id={contentId}
+          className="reasoning-content"
+          role="region"
+          aria-label="模型推理草稿，不代表 DS 娘的真实内心"
+          aria-live="off"
+        >
+          <small>模型推理草稿，可能不准确</small>
+          <p>{text}</p>
+          {streaming ? <i className="stream-caret" aria-hidden="true" /> : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+export function MessageBubble({ message }: { message: TimelineMessage }) {
   if (message.role === "game") {
     return (
       <div className="timeline-event">
@@ -20,7 +75,10 @@ function MessageBubble({ message }: { message: TimelineMessage }) {
         <CompanionPortrait compact expression={message.expression} />
       ) : null}
       <div className="message-copy">
-        <p>{message.text}</p>
+        {message.role === "companion" && message.reasoning ? (
+          <ReasoningPanel text={message.reasoning} streaming={message.pending === true} />
+        ) : null}
+        {message.text ? <p>{message.text}</p> : null}
         <div className="message-meta">
           {message.replayDiscussion ? (
             <strong>复盘讨论 · {message.replayFrameIndex === 0 ? "开局" : `第 ${message.replayFrameIndex} 手`}</strong>
@@ -54,17 +112,89 @@ export function CompanionPanel({
 }) {
   const [text, setText] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
-  const lastMessageId = game.messages.at(-1)?.id;
+  const contentRef = useRef<HTMLDivElement>(null);
+  const followLatestRef = useRef(true);
+  const lastMessage = game.messages.at(-1);
+  const lastMessageId = lastMessage?.id;
+  const lastMessageProgress = `${lastMessage?.text.length ?? 0}:${lastMessage?.reasoning?.length ?? 0}`;
+  const hasVisibleStreamingMessage = game.messages.some(
+    (message) =>
+      message.role === "companion" &&
+      message.pending &&
+      Boolean(message.text || message.reasoning),
+  );
+  const lastReplyUsedFallback = [...game.messages]
+    .reverse()
+    .find((message) => message.role === "companion")?.localFallback === true;
+  const finalCompanion = [...game.messages]
+    .reverse()
+    .find(
+      (message) =>
+        message.role === "companion" &&
+        message.pending !== true &&
+        message.streamProvisional !== true,
+    );
+  const announcementContext = `${game.id}:${replayMode ? "replay" : "live"}`;
+  const announcementContextRef = useRef(announcementContext);
+  const announcedMessageIdRef = useRef(finalCompanion?.id ?? null);
+  const [finalReplyAnnouncement, setFinalReplyAnnouncement] = useState("");
+
+  useEffect(() => {
+    if (announcementContextRef.current !== announcementContext) {
+      announcementContextRef.current = announcementContext;
+      announcedMessageIdRef.current = finalCompanion?.id ?? null;
+      setFinalReplyAnnouncement("");
+      return;
+    }
+    if (!finalCompanion || announcedMessageIdRef.current === finalCompanion.id) return;
+    announcedMessageIdRef.current = finalCompanion.id;
+    setFinalReplyAnnouncement(`DS 娘回复：${finalCompanion.text}`);
+  }, [announcementContext, finalCompanion?.id, finalCompanion?.text]);
 
   useEffect(() => {
     const element = listRef.current;
-    if (element) element.scrollTo({ top: element.scrollHeight, behavior: "smooth" });
-  }, [game.messages.length, lastMessageId]);
+    const content = contentRef.current;
+    if (!element) return;
+
+    const scrollToLatest = () => {
+      if (!followLatestRef.current) return;
+      element.scrollTo({ top: element.scrollHeight, behavior: "auto" });
+    };
+    const onScroll = () => {
+      followLatestRef.current = isNearChatBottom(element);
+    };
+
+    element.addEventListener("scroll", onScroll, { passive: true });
+    const frame = requestAnimationFrame(scrollToLatest);
+    let observer: ResizeObserver | undefined;
+    if (content && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(scrollToLatest);
+      observer.observe(content);
+    }
+
+    return () => {
+      cancelAnimationFrame(frame);
+      element.removeEventListener("scroll", onScroll);
+      observer?.disconnect();
+    };
+  }, []);
+
+  useEffect(() => {
+    const element = listRef.current;
+    if (element && followLatestRef.current) {
+      const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+      element.scrollTo({
+        top: element.scrollHeight,
+        behavior: lastMessage?.pending || reduceMotion ? "auto" : "smooth",
+      });
+    }
+  }, [game.messages.length, lastMessageId, lastMessageProgress, lastMessage?.pending]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     const value = text.trim();
     if (!value || busy) return;
+    followLatestRef.current = true;
     setText("");
     await onChat(value);
   }
@@ -89,25 +219,35 @@ export function CompanionPanel({
         </div>
       </header>
 
-      <div className="chat-timeline" ref={listRef} aria-live="polite">
-        {game.messages.length === 0 ? (
-          <div className="chat-empty">
-            <span>第一句话还没有落下。</span>
-            <p>走一步棋，或先和她打个招呼。</p>
-          </div>
-        ) : (
-          game.messages.map((message) => <MessageBubble key={message.id} message={message} />)
-        )}
-        {busy ? (
-          <div className="typing-row" aria-label="DS 娘正在思考">
-            <i />
-            <i />
-            <i />
-          </div>
-        ) : null}
+      <div className="chat-timeline" ref={listRef} aria-live="off">
+        <div className="chat-timeline-content" ref={contentRef}>
+          {game.messages.length === 0 ? (
+            <div className="chat-empty">
+              <span>第一句话还没有落下。</span>
+              <p>走一步棋，或先和她打个招呼。</p>
+            </div>
+          ) : (
+            game.messages.map((message) => <MessageBubble key={message.id} message={message} />)
+          )}
+          {busy && !hasVisibleStreamingMessage ? (
+            <div className="typing-row" aria-label="DS 娘正在思考">
+              <i />
+              <i />
+              <i />
+            </div>
+          ) : null}
+        </div>
       </div>
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {finalReplyAnnouncement}
+      </p>
 
       {chatError ? <p className="chat-inline-error" role="status">{chatError}</p> : null}
+      {lastReplyUsedFallback ? (
+        <p className="chat-fallback-note" role="status">
+          模型暂时没接上，这句由本地陪伴模式回应。
+        </p>
+      ) : null}
 
       <form className={`chat-input${replayMode ? " is-replay-chat" : ""}`} onSubmit={submit}>
         {replayMode ? (

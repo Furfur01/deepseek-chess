@@ -86,6 +86,7 @@ async function shutdown(signal: string): Promise<void> {
   // Stop accepting requests and let in-flight game locks finish before waiting
   // for the dialogue jobs those requests may have scheduled.
   await app.close();
+  await service.closeReplayAnalyses();
   await service.waitForIdle();
   await closeFairyStockfishEvaluator();
   await pikafishGuide.close();

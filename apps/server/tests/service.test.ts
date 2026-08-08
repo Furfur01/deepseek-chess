@@ -5,6 +5,8 @@ import { CompanionDatabase } from "../src/database.ts";
 import { GameEventBus } from "../src/event-bus.ts";
 import { CompanionService, ServiceError } from "../src/service.ts";
 import type {
+  ChatReplyInput,
+  CompanionProviderStream,
   EventEnvelope,
   PositionEvaluatorPort,
   ProviderConfig,
@@ -69,6 +71,281 @@ test("a submitted turn persists two legal half-moves with ordered WS versions", 
     );
   } finally {
     unsubscribe();
+    database.close();
+  }
+});
+
+test("aborting active chat streaming cancels generation without persisting provisional output", async () => {
+  class AbortableStreamProvider extends FakeProvider {
+    override async *streamChatReply(
+      _input: ChatReplyInput,
+      _config: ProviderConfig,
+      signal?: AbortSignal,
+    ): CompanionProviderStream {
+      yield { type: "reasoning-delta", delta: "这段推理只能临时展示。" };
+      yield { type: "content-delta", delta: "这段正文还没有完成。" };
+      await new Promise<void>((_resolve, reject) => {
+        signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+      throw new Error("unreachable");
+    }
+  }
+
+  const { database, service } = fixture(new AbortableStreamProvider());
+  try {
+    const created = await service.createGame();
+    const before = database.listMessages(created.game.id).length;
+    const controller = new AbortController();
+    const stream = service.chatStream({
+      gameId: created.game.id,
+      message: "请陪我慢慢说。",
+      expectedBoardVersion: created.game.boardVersion,
+      signal: controller.signal,
+    });
+    const meta = await stream.next();
+    const reasoning = await stream.next();
+    const provisional = await stream.next();
+    assert.equal(meta.value?.type, "meta");
+    assert.equal(reasoning.value?.type, "reasoning-delta");
+    assert.equal(provisional.value?.type, "content-delta");
+    controller.abort();
+    await assert.rejects(
+      () => stream.next(),
+      (error: unknown) =>
+        error instanceof DOMException && error.name === "AbortError",
+    );
+    const messages = database.listMessages(created.game.id);
+    assert.equal(messages.length, before + 1);
+    assert.equal(messages.at(-1)?.role, "user");
+    assert.doesNotMatch(JSON.stringify(messages), /临时展示|没有完成/u);
+  } finally {
+    database.close();
+  }
+});
+
+test("closing a service stream immediately finalizes a provider suspended at yield", async () => {
+  class CleanupProvider extends FakeProvider {
+    cleaned = false;
+
+    override async *streamChatReply(
+      _input: ChatReplyInput,
+      _config: ProviderConfig,
+    ): CompanionProviderStream {
+      try {
+        yield { type: "reasoning-delta", delta: "足够长的临时推理。" };
+        await new Promise<never>(() => undefined);
+      } finally {
+        this.cleaned = true;
+      }
+      throw new Error("unreachable");
+    }
+  }
+  const provider = new CleanupProvider();
+  const { database, service } = fixture(provider);
+  try {
+    const created = await service.createGame();
+    const stream = service.chatStream({
+      gameId: created.game.id,
+      message: "先停一下。",
+      expectedBoardVersion: created.game.boardVersion,
+    });
+    assert.equal((await stream.next()).value?.type, "meta");
+    assert.equal((await stream.next()).value?.type, "reasoning-delta");
+    await stream.return();
+    assert.equal(provider.cleaned, true);
+  } finally {
+    database.close();
+  }
+});
+
+test("active stream rejects a stale expected board version before any state write", async () => {
+  const { database, service } = fixture();
+  try {
+    const created = await service.createGame();
+    const beforeMessages = database.listMessages(created.game.id);
+    const beforeGame = database.getGame(created.game.id);
+    const beforeMemories = database.listMemories({ limit: 200 });
+    const stream = service.chatStream({
+      gameId: created.game.id,
+      message: "记住我喜欢先手进攻。",
+      expectedBoardVersion: created.game.boardVersion + 1,
+    });
+    await assert.rejects(
+      () => stream.next(),
+      (error: unknown) =>
+        error instanceof ServiceError &&
+        error.statusCode === 409 &&
+        error.code === "BOARD_VERSION_CONFLICT",
+    );
+    assert.deepEqual(database.listMessages(created.game.id), beforeMessages);
+    assert.deepEqual(database.listMemories({ limit: 200 }), beforeMemories);
+    assert.deepEqual(database.getGame(created.game.id), beforeGame);
+  } finally {
+    database.close();
+  }
+});
+
+test("service never persists a third-party provider's incomplete non-fallback text", async () => {
+  class IncompleteProvider extends FakeProvider {
+    override async *streamChatReply(): CompanionProviderStream {
+      yield { type: "content-delta", delta: "这只是没有结束的半句话" };
+      return {
+        content: "这只是没有结束的半句话",
+        expression: "thinking",
+        usedFallback: false,
+        reasoningTruncated: false,
+        upstreamComplete: false,
+      };
+    }
+  }
+  const { database, service } = fixture(new IncompleteProvider());
+  try {
+    const created = await service.createGame();
+    const beforeCompanionCount = database.listMessages(created.game.id)
+      .filter((message) => message.role === "companion").length;
+    const stream = service.chatStream({
+      gameId: created.game.id,
+      message: "请说完整。",
+      expectedBoardVersion: created.game.boardVersion,
+    });
+    assert.equal((await stream.next()).value?.type, "meta");
+    assert.equal((await stream.next()).value?.type, "content-delta");
+    await assert.rejects(
+      () => stream.next(),
+      (error: unknown) =>
+        error instanceof ServiceError &&
+        error.code === "INVALID_PROVIDER_STREAM_COMPLETION",
+    );
+    const stored = database.sqlite
+      .prepare("SELECT role, content FROM messages WHERE game_id = ? ORDER BY rowid")
+      .all(created.game.id) as Array<{ role: string; content: string }>;
+    assert.equal(
+      stored.filter((message) => message.role === "companion").length,
+      beforeCompanionCount,
+    );
+    assert.doesNotMatch(JSON.stringify(stored), /没有结束的半句话/u);
+  } finally {
+    database.close();
+  }
+});
+
+test("the latest same-board chat request wins when an older reply finishes later", async () => {
+  type Reply = Awaited<ReturnType<FakeProvider["generateChatReply"]>>;
+  class DeferredChatProvider extends FakeProvider {
+    readonly pending = new Map<string, (reply: Reply) => void>();
+
+    override generateChatReply(
+      input: ChatReplyInput,
+    ): Promise<Reply> {
+      return new Promise((resolve) => {
+        this.pending.set(input.message, resolve);
+      });
+    }
+
+    resolve(message: string, content: string): void {
+      const resolve = this.pending.get(message);
+      if (!resolve) throw new Error(`No pending chat for ${message}`);
+      resolve({ content, expression: "happy", usedFallback: false });
+      this.pending.delete(message);
+    }
+  }
+
+  const provider = new DeferredChatProvider();
+  const { database, events, service } = fixture(provider);
+  const seen: EventEnvelope[] = [];
+  const unsubscribe = events.subscribe((event) => seen.push(event));
+  try {
+    const created = await service.createGame();
+    const older = service.chat({ gameId: created.game.id, message: "先问的问题" });
+    while (!provider.pending.has("先问的问题")) await Promise.resolve();
+    const newer = service.chat({ gameId: created.game.id, message: "后问的问题" });
+    while (!provider.pending.has("后问的问题")) await Promise.resolve();
+
+    provider.resolve("后问的问题", "后问问题的回答");
+    const newerResult = await newer;
+    provider.resolve("先问的问题", "迟到的旧回答");
+    const olderResult = await older;
+
+    assert.equal(newerResult.stale, false);
+    assert.equal(olderResult.stale, true);
+    const visible = database.listMessages(created.game.id);
+    assert.ok(visible.some((message) => message.content === "后问问题的回答"));
+    assert.ok(visible.every((message) => message.content !== "迟到的旧回答"));
+    const oldStored = database.sqlite
+      .prepare("SELECT stale FROM messages WHERE game_id = ? AND content = ?")
+      .get(created.game.id, "迟到的旧回答") as { stale: number };
+    assert.equal(Number(oldStored.stale), 1);
+    assert.equal(
+      seen.filter(
+        (event) =>
+          event.type === "chat.message" &&
+          (event.payload as { message?: { role?: string } }).message?.role === "companion",
+      ).length,
+      1,
+    );
+  } finally {
+    unsubscribe();
+    database.close();
+  }
+});
+
+test("replay streaming validates the authoritative frame again before done", async () => {
+  class DeferredReplayStreamProvider extends FakeProvider {
+    private release: (() => void) | undefined;
+
+    override async *streamReplayChatReply(
+      _input: ReplayChatReplyInput,
+      _config: ProviderConfig,
+    ): CompanionProviderStream {
+      yield { type: "reasoning-delta", delta: "先核对旧帧。" };
+      yield { type: "content-delta", delta: "这只是暂显内容。" };
+      await new Promise<void>((resolve) => {
+        this.release = resolve;
+      });
+      return {
+        content: "这只是暂显内容。",
+        expression: "thinking",
+        usedFallback: false,
+        reasoningTruncated: false,
+        upstreamComplete: true,
+      };
+    }
+
+    resolve(): void {
+      if (!this.release) throw new Error("No replay stream is pending");
+      this.release();
+    }
+  }
+
+  const provider = new DeferredReplayStreamProvider();
+  const { database, service } = fixture(provider);
+  try {
+    const created = await service.createGame();
+    const stream = service.replayChatStream({
+      gameId: created.game.id,
+      message: "回看开局。",
+      frameIndex: 0,
+      recentDiscussion: [],
+    });
+    assert.equal((await stream.next()).value?.type, "meta");
+    assert.equal((await stream.next()).value?.type, "reasoning-delta");
+    assert.equal((await stream.next()).value?.type, "content-delta");
+    const finishing = stream.next();
+    await service.resign({
+      gameId: created.game.id,
+      expectedBoardVersion: 0,
+    });
+    provider.resolve();
+    await assert.rejects(
+      () => finishing,
+      (error: unknown) =>
+        error instanceof ServiceError && error.code === "REPLAY_FRAME_CHANGED",
+    );
+  } finally {
     database.close();
   }
 });

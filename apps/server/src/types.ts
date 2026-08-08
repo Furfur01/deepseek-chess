@@ -144,12 +144,47 @@ export interface EngineGuidanceLine {
   pv?: string[];
 }
 
+export interface PikafishWdl {
+  win: number;
+  draw: number;
+  loss: number;
+}
+
+export interface PikafishExactLine extends EngineGuidanceLine {
+  depth: number;
+  seldepth?: number;
+  nodes?: number;
+  timeMs?: number;
+  wdl: PikafishWdl;
+}
+
+export interface PikafishReplayAnalysisRequest {
+  fen: string;
+  initialFen: string;
+  moves: string[];
+  playedMove?: string;
+}
+
+export interface PikafishReplayAnalysisSnapshot {
+  depth: number;
+  seldepth?: number;
+  nodes?: number;
+  timeMs?: number;
+  lines: PikafishExactLine[];
+  playedLine?: PikafishExactLine;
+}
+
 export interface PikafishGuidePort {
   analyze(
     fen: string,
     config: PikafishConfig,
     signal?: AbortSignal,
   ): Promise<EngineGuidanceLine[] | null>;
+  analyzeReplayFrame?(
+    input: PikafishReplayAnalysisRequest,
+    config: PikafishConfig,
+    signal?: AbortSignal,
+  ): Promise<PikafishReplayAnalysisSnapshot | null>;
   readonly status?: {
     state: string;
     available: boolean;
@@ -357,6 +392,8 @@ export interface ReplayFrameContext {
 export interface ReplayChatReplyInput {
   message: string;
   frame: ReplayFrameContext;
+  /** Optional engine facts verified by the authoritative replay-analysis layer. */
+  analysis?: ReplayChatAnalysisContext;
   recentDiscussion: ReplayDiscussionMessage[];
   memories: MemoryRecord[];
   relationshipSummary: string;
@@ -373,6 +410,129 @@ export interface ReplayChatReply {
   expression: Expression;
   usedFallback: boolean;
 }
+
+export type ReplayAnalysisState =
+  | "queued"
+  | "running"
+  | "complete"
+  | "degraded"
+  | "failed"
+  | "stale";
+
+export type ReplayMoveClassification =
+  | "best"
+  | "excellent"
+  | "good"
+  | "inaccuracy"
+  | "mistake"
+  | "blunder";
+
+/** Engine score normalized to Red's point of view. */
+export type ReplayAnalysisScore = { cp: number } | { mate: number };
+
+/** Win/draw/loss permille normalized to Red's point of view. */
+export interface ReplayAnalysisWdl {
+  win: number;
+  draw: number;
+  loss: number;
+}
+
+export interface ReplayAnalysisPvMove {
+  iccs: string;
+  notation: string;
+}
+
+export interface ReplayAnalysisLine {
+  rank: number;
+  move: string;
+  moveNotation: string;
+  score: ReplayAnalysisScore;
+  wdl: ReplayAnalysisWdl;
+  pv: ReplayAnalysisPvMove[];
+}
+
+export interface ReplayAnalysisPosition {
+  frameIndex: number;
+  turn: Color;
+  depth: number | null;
+  seldepth?: number;
+  nodes?: number;
+  timeMs?: number;
+  score: ReplayAnalysisScore | null;
+  wdl: ReplayAnalysisWdl | null;
+  lines: ReplayAnalysisLine[];
+}
+
+export interface ReplayAnalyzedMove {
+  frameIndex: number;
+  iccs: string;
+  notation: string;
+  side: Color;
+  lossCp?: number;
+  lossExpectedPoints?: number;
+  classification: ReplayMoveClassification;
+  bestMove?: string;
+  bestMoveNotation?: string;
+}
+
+/**
+ * Read-only analysis facts that a companion reply may discuss. The revision is
+ * carried for traceability, while callers bind replies to the analysis id,
+ * board version, and immutable facts for the requested frame.
+ */
+export interface ReplayChatAnalysisContext {
+  analysisId: string;
+  analysisRevision: number;
+  boardVersion: number;
+  /** The displayed position after that frame's move; null while it is still queued. */
+  currentPosition: ReplayAnalysisPosition | null;
+  /** The root used to classify that move (frameIndex - 1; frame 0 uses itself). */
+  decisionPosition: ReplayAnalysisPosition;
+  move: ReplayAnalyzedMove | null;
+}
+
+export type ReplayAnalysisSummary = Record<
+  Color,
+  Record<ReplayMoveClassification, number>
+>;
+
+export interface ReplayAnalysisReport {
+  gameId: string;
+  analysisId: string;
+  revision: number;
+  boardVersion: number;
+  state: ReplayAnalysisState;
+  analyzedFrames: number;
+  totalFrames: number;
+  positions: ReplayAnalysisPosition[];
+  moves: ReplayAnalyzedMove[];
+  summary: ReplayAnalysisSummary;
+  reason?:
+    | "PIKAFISH_DISABLED"
+    | "PIKAFISH_UNAVAILABLE"
+    | "ANALYSIS_ERROR"
+    | "MAINLINE_CHANGED"
+    | "SHUTDOWN";
+}
+
+/** Ephemeral provider output. Reasoning is never persisted or reused as context. */
+export type CompanionProviderStreamEvent =
+  | { type: "reasoning-delta"; delta: string }
+  | { type: "content-delta"; delta: string; reset?: boolean };
+
+export interface CompanionProviderStreamResult {
+  content: string;
+  expression: Expression;
+  usedFallback: boolean;
+  reasoningTruncated: boolean;
+  upstreamComplete: boolean;
+}
+
+export type CompanionProviderStream = AsyncGenerator<
+  CompanionProviderStreamEvent,
+  CompanionProviderStreamResult,
+  void
+>;
 
 export interface CompanionProviderPort {
   generateRoundReply(
@@ -395,6 +555,16 @@ export interface CompanionProviderPort {
     expression: Expression;
     usedFallback: boolean;
   }>;
+  streamChatReply?(
+    input: ChatReplyInput,
+    config: ProviderConfig,
+    signal?: AbortSignal,
+  ): CompanionProviderStream;
+  streamReplayChatReply?(
+    input: ReplayChatReplyInput,
+    config: ProviderConfig,
+    signal?: AbortSignal,
+  ): CompanionProviderStream;
 }
 
 export const DEFAULT_AFFECT: AffectState = Object.freeze({

@@ -809,6 +809,29 @@ export class CompanionDatabase {
     return rows.map(messageFromRow);
   }
 
+  latestVisibleChatUserMessage(gameId: string): PersistedMessage | null {
+    const row = this.sqlite
+      .prepare(`
+        SELECT current_message.*
+        FROM messages AS current_message
+        WHERE current_message.game_id = ?
+          AND current_message.role = 'user'
+          AND current_message.kind = 'chat'
+          AND current_message.stale = 0
+          AND NOT EXISTS (
+            SELECT 1
+            FROM moves AS undone_move
+            WHERE undone_move.game_id = current_message.game_id
+              AND undone_move.board_version = current_message.board_version
+              AND undone_move.is_undone = 1
+          )
+        ORDER BY current_message.created_at DESC, current_message.rowid DESC
+        LIMIT 1
+      `)
+      .get(gameId) as SqlRow | undefined;
+    return row ? messageFromRow(row) : null;
+  }
+
   listMessagesThroughVersion(
     gameId: string,
     maxBoardVersion: number,

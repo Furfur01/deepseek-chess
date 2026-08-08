@@ -3,6 +3,13 @@ import {
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
 
+import type {
+  PikafishExactLine,
+  PikafishReplayAnalysisRequest,
+  PikafishReplayAnalysisSnapshot,
+  PikafishWdl,
+} from "./types.ts";
+
 export interface PikafishPowerConfig {
   enabled: boolean;
   threads: number;
@@ -76,6 +83,10 @@ interface NormalizedPowerConfig {
 
 interface ParsedLine extends PikafishGuidedLine {
   depth: number;
+}
+
+interface ParsedExactLine extends PikafishExactLine {
+  pv: string[];
 }
 
 const UCI_MOVE = /^[a-i][0-9][a-i][0-9]$/u;
@@ -238,6 +249,177 @@ function parseGuidedLines(
   return deepestPartial;
 }
 
+function parseExactInfoLine(
+  line: string,
+  guidePlies: number,
+): ParsedExactLine | null {
+  if (!line.startsWith("info ") || /\b(?:lowerbound|upperbound)\b/u.test(line)) {
+    return null;
+  }
+  const depthMatch = /\bdepth\s+(\d+)\b/u.exec(line);
+  const rankMatch = /\bmultipv\s+(\d+)\b/u.exec(line);
+  const scoreMatch = /\bscore\s+(cp|mate)\s+(-?\d+)\b/u.exec(line);
+  const wdlMatch = /\bwdl\s+(\d+)\s+(\d+)\s+(\d+)\b/u.exec(line);
+  const pvMatch = /\bpv\s+(.+)$/u.exec(line);
+  if (!depthMatch || !scoreMatch || !wdlMatch || !pvMatch) return null;
+
+  const depth = Number.parseInt(depthMatch[1] ?? "", 10);
+  const rank = Number.parseInt(rankMatch?.[1] ?? "1", 10);
+  const score = Number.parseInt(scoreMatch[2] ?? "", 10);
+  const wdl: PikafishWdl = {
+    win: Number.parseInt(wdlMatch[1] ?? "", 10),
+    draw: Number.parseInt(wdlMatch[2] ?? "", 10),
+    loss: Number.parseInt(wdlMatch[3] ?? "", 10),
+  };
+  if (
+    !Number.isInteger(depth) ||
+    depth < 1 ||
+    !Number.isInteger(rank) ||
+    rank < 1 ||
+    !Number.isFinite(score) ||
+    !Object.values(wdl).every((value) => Number.isInteger(value) && value >= 0) ||
+    wdl.win + wdl.draw + wdl.loss <= 0
+  ) {
+    return null;
+  }
+
+  const pv: string[] = [];
+  for (const token of (pvMatch[1] ?? "").trim().split(/\s+/u)) {
+    if (!UCI_MOVE.test(token)) break;
+    pv.push(token);
+    if (pv.length >= guidePlies) break;
+  }
+  const move = pv[0];
+  if (!move) return null;
+
+  const optionalInteger = (pattern: RegExp): number | undefined => {
+    const value = Number.parseInt(pattern.exec(line)?.[1] ?? "", 10);
+    return Number.isInteger(value) && value >= 0 ? value : undefined;
+  };
+  const seldepth = optionalInteger(/\bseldepth\s+(\d+)\b/u);
+  const nodes = optionalInteger(/\bnodes\s+(\d+)\b/u);
+  const timeMs = optionalInteger(/\btime\s+(\d+)\b/u);
+  return {
+    move,
+    rank,
+    depth,
+    wdl,
+    pv,
+    ...(seldepth === undefined ? {} : { seldepth }),
+    ...(nodes === undefined ? {} : { nodes }),
+    ...(timeMs === undefined ? {} : { timeMs }),
+    ...(scoreMatch[1] === "mate" ? { mate: score } : { scoreCp: score }),
+  };
+}
+
+function parseExactSnapshot(
+  output: readonly string[],
+  multiPv: number,
+  guidePlies: number,
+): PikafishReplayAnalysisSnapshot | null {
+  let maximumObservedRank = 0;
+  for (const line of output) {
+    if (!line.startsWith("info ")) continue;
+    const observedRank = Number.parseInt(
+      /\bmultipv\s+(\d+)\b/u.exec(line)?.[1] ?? "1",
+      10,
+    );
+    if (
+      Number.isInteger(observedRank) &&
+      observedRank >= 1 &&
+      observedRank <= multiPv
+    ) {
+      maximumObservedRank = Math.max(maximumObservedRank, observedRank);
+    }
+  }
+  if (maximumObservedRank < 1) return null;
+
+  // MultiPV is emitted as rank 1..N batches. Keeping batch boundaries avoids
+  // combining an old rank-1 score with a reused lower-depth rank-N line from a
+  // partially completed final iteration.
+  const completed: ParsedExactLine[][] = [];
+  let current: ParsedExactLine[] = [];
+  let currentDepth = -1;
+  for (const outputLine of output) {
+    if (!outputLine.startsWith("info ")) continue;
+    const rank = Number.parseInt(
+      /\bmultipv\s+(\d+)\b/u.exec(outputLine)?.[1] ?? "1",
+      10,
+    );
+    if (!Number.isInteger(rank) || rank < 1 || rank > maximumObservedRank) {
+      continue;
+    }
+    const parsed = parseExactInfoLine(outputLine, guidePlies);
+    if (rank === 1) {
+      current = parsed?.rank === 1 ? [parsed] : [];
+      currentDepth = parsed?.depth ?? -1;
+    } else if (
+      parsed &&
+      current.length === rank - 1 &&
+      parsed.rank === rank &&
+      parsed.depth === currentDepth
+    ) {
+      current.push(parsed);
+    } else {
+      current = [];
+      currentDepth = -1;
+    }
+    if (current.length === maximumObservedRank) {
+      completed.push([...current]);
+      current = [];
+      currentDepth = -1;
+    }
+  }
+  const lines = completed.reduce<ParsedExactLine[] | null>(
+    (best, candidate) =>
+      !best || (candidate[0]?.depth ?? -1) >= (best[0]?.depth ?? -1)
+        ? candidate
+        : best,
+    null,
+  );
+  const primary = lines?.[0];
+  if (!lines || !primary) return null;
+  return {
+    depth: primary.depth,
+    lines,
+    ...(primary.seldepth === undefined ? {} : { seldepth: primary.seldepth }),
+    ...(primary.nodes === undefined ? {} : { nodes: primary.nodes }),
+    ...(primary.timeMs === undefined ? {} : { timeMs: primary.timeMs }),
+  };
+}
+
+function parseExactPlayedLine(
+  output: readonly string[],
+  depth: number,
+  playedMove: string,
+  guidePlies: number,
+): PikafishExactLine | null {
+  let result: ParsedExactLine | null = null;
+  for (const line of output) {
+    const parsed = parseExactInfoLine(line, guidePlies);
+    if (parsed?.depth === depth && parsed.move === playedMove) {
+      result = parsed;
+    }
+  }
+  return result;
+}
+
+function validReplayRequest(input: PikafishReplayAnalysisRequest): boolean {
+  return (
+    validFen(input.fen) &&
+    validFen(input.initialFen) &&
+    input.moves.length <= 1_000 &&
+    input.moves.every((move) => UCI_MOVE.test(move)) &&
+    (input.playedMove === undefined || UCI_MOVE.test(input.playedMove))
+  );
+}
+
+function replayPositionCommand(input: PikafishReplayAnalysisRequest): string {
+  return `position fen ${toPikafishFen(input.initialFen)}${
+    input.moves.length > 0 ? ` moves ${input.moves.join(" ")}` : ""
+  }`;
+}
+
 /**
  * Serialized adapter for a native Pikafish UCI process.
  *
@@ -321,6 +503,30 @@ export class PikafishGuide {
     return task;
   }
 
+  analyzeReplayFrame(
+    input: PikafishReplayAnalysisRequest,
+    config: PikafishPowerConfig,
+    signal?: AbortSignal,
+  ): Promise<PikafishReplayAnalysisSnapshot | null> {
+    if (
+      this.#closed ||
+      !config.enabled ||
+      !validReplayRequest(input) ||
+      signal?.aborted
+    ) {
+      return Promise.resolve(null);
+    }
+    const task = this.#tail.then(
+      () => this.#analyzeReplayFrame(input, normalizeConfig(config), signal),
+      () => this.#analyzeReplayFrame(input, normalizeConfig(config), signal),
+    );
+    this.#tail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+
   async close(): Promise<void> {
     if (this.#closed) {
       return;
@@ -373,6 +579,99 @@ export class PikafishGuide {
         config.multiPv,
         config.guidePlies,
       );
+    } catch (error) {
+      const normalizedError = asError(error);
+      this.#lastError = normalizedError.message;
+      this.#resetProcess(normalizedError);
+      return null;
+    }
+  }
+
+  async #analyzeReplayFrame(
+    input: PikafishReplayAnalysisRequest,
+    config: NormalizedPowerConfig,
+    signal?: AbortSignal,
+  ): Promise<PikafishReplayAnalysisSnapshot | null> {
+    if (this.#closed || signal?.aborted) return null;
+
+    try {
+      const processHandle = await this.#ensureReady(signal);
+      if (this.#closed || signal?.aborted) {
+        throw new PikafishProcessError("Pikafish analysis aborted");
+      }
+      this.#write(processHandle, `setoption name Threads value ${config.threads}`);
+      this.#write(processHandle, `setoption name Hash value ${config.hashMb}`);
+      this.#write(processHandle, `setoption name MultiPV value ${config.multiPv}`);
+      this.#write(processHandle, "setoption name UCI_ShowWDL value true");
+      await this.#command(
+        processHandle,
+        "isready",
+        (line) => line === "readyok",
+        this.#startupTimeoutMs,
+        signal,
+      );
+
+      const positionCommand = replayPositionCommand(input);
+      this.#write(processHandle, positionCommand);
+      this.#state = "searching";
+      const rootOutput = await this.#command(
+        processHandle,
+        `go movetime ${config.moveTimeMs}`,
+        (line) => line.startsWith("bestmove "),
+        config.moveTimeMs + this.#searchTimeoutPaddingMs,
+        signal,
+      );
+      const snapshot = parseExactSnapshot(
+        rootOutput,
+        config.multiPv,
+        config.guidePlies,
+      );
+      if (!snapshot) {
+        this.#state = "ready";
+        return null;
+      }
+
+      const playedMove = input.playedMove;
+      if (!playedMove) {
+        this.#state = "ready";
+        this.#lastError = undefined;
+        return snapshot;
+      }
+      const rootPlayed = snapshot.lines.find((line) => line.move === playedMove);
+      if (rootPlayed) {
+        this.#state = "ready";
+        this.#lastError = undefined;
+        return { ...snapshot, playedLine: rootPlayed };
+      }
+
+      this.#write(processHandle, "setoption name MultiPV value 1");
+      await this.#command(
+        processHandle,
+        "isready",
+        (line) => line === "readyok",
+        this.#startupTimeoutMs,
+        signal,
+      );
+      this.#write(processHandle, positionCommand);
+      const playedOutput = await this.#command(
+        processHandle,
+        `go depth ${snapshot.depth} searchmoves ${playedMove}`,
+        (line) => line.startsWith("bestmove "),
+        Math.max(
+          5_000,
+          config.moveTimeMs * 4 + this.#searchTimeoutPaddingMs,
+        ),
+        signal,
+      );
+      const playedLine = parseExactPlayedLine(
+        playedOutput,
+        snapshot.depth,
+        playedMove,
+        config.guidePlies,
+      );
+      this.#state = "ready";
+      this.#lastError = undefined;
+      return playedLine ? { ...snapshot, playedLine } : snapshot;
     } catch (error) {
       const normalizedError = asError(error);
       this.#lastError = normalizedError.message;

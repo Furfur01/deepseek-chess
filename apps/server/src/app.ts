@@ -23,7 +23,11 @@ import {
   OpenAICompatibleCompanion,
   OpenAICompatibleModelCatalog,
 } from "./provider.ts";
-import { CompanionService, ServiceError } from "./service.ts";
+import {
+  type CompanionHttpStream,
+  CompanionService,
+  ServiceError,
+} from "./service.ts";
 
 const MEMORY_KINDS = new Set<MemoryRecord["kind"]>([
   "preference",
@@ -71,6 +75,137 @@ function optionalExpectedVersion(body: Record<string, unknown>): number | undefi
 
 function sendCreated(reply: FastifyReply, value: unknown): unknown {
   return reply.code(201).send(value);
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+function encodeSse(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+async function writeSse(
+  reply: FastifyReply,
+  event: string,
+  data: unknown,
+): Promise<void> {
+  if (reply.raw.destroyed || reply.raw.writableEnded) {
+    throw new DOMException("The browser closed the stream", "AbortError");
+  }
+  if (reply.raw.write(encodeSse(event, data))) return;
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = (): void => {
+      reply.raw.off("drain", onDrain);
+      reply.raw.off("close", onClose);
+      reply.raw.off("error", onError);
+    };
+    const onDrain = (): void => {
+      cleanup();
+      resolve();
+    };
+    const onClose = (): void => {
+      cleanup();
+      reject(new DOMException("The browser closed the stream", "AbortError"));
+    };
+    const onError = (): void => {
+      cleanup();
+      reject(new DOMException("The browser closed the stream", "AbortError"));
+    };
+    reply.raw.once("drain", onDrain);
+    reply.raw.once("close", onClose);
+    reply.raw.once("error", onError);
+  });
+}
+
+function safeStreamError(error: unknown): {
+  code: string;
+  message: string;
+  retryable: boolean;
+} {
+  if (error instanceof ServiceError) {
+    return {
+      code: error.code,
+      message: error.message,
+      retryable:
+        error.code === "REPLAY_FRAME_CHANGED" ||
+        error.code === "REPLAY_ANALYSIS_CHANGED",
+    };
+  }
+  return {
+    code: "STREAM_FAILED",
+    message: "The local companion service could not complete the stream",
+    retryable: true,
+  };
+}
+
+async function sendCompanionSse(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  createStream: (signal: AbortSignal) => CompanionHttpStream,
+): Promise<void> {
+  const controller = new AbortController();
+  const onRequestAborted = (): void => controller.abort();
+  const onResponseClosed = (): void => {
+    if (!reply.raw.writableEnded) controller.abort();
+  };
+  request.raw.once("aborted", onRequestAborted);
+  reply.raw.once("close", onResponseClosed);
+  const stream = createStream(controller.signal);
+  let streamStarted = false;
+  let requestId: string | undefined;
+  let streamClosed = false;
+  const closeStream = async (): Promise<void> => {
+    if (streamClosed) return;
+    streamClosed = true;
+    await stream.return(undefined).catch(() => undefined);
+  };
+
+  try {
+    // Run validation and authoritative preparation before committing SSE
+    // headers, so ordinary 4xx errors retain the existing JSON shape.
+    const first = await stream.next();
+    if (first.done) return;
+    requestId =
+      typeof first.value.data.requestId === "string"
+        ? first.value.data.requestId
+        : undefined;
+
+    reply.hijack();
+    streamStarted = true;
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    await writeSse(reply, first.value.type, first.value.data);
+
+    for (;;) {
+      const next = await stream.next();
+      if (next.done) break;
+      await writeSse(reply, next.value.type, next.value.data);
+    }
+  } catch (error) {
+    await closeStream();
+    if (controller.signal.aborted || isAbortError(error)) return;
+    if (!reply.raw.headersSent) throw error;
+    await writeSse(reply, "error", {
+      requestId: requestId ?? "unknown",
+      ...safeStreamError(error),
+    }).catch(() => undefined);
+  } finally {
+    await closeStream();
+    request.raw.off("aborted", onRequestAborted);
+    reply.raw.off("close", onResponseClosed);
+    if (
+      streamStarted &&
+      !reply.raw.writableEnded &&
+      !reply.raw.destroyed
+    ) {
+      reply.raw.end();
+    }
+  }
 }
 
 export interface AppDependencies {
@@ -126,6 +261,7 @@ export async function createApp(
     events,
     considerateMode: dependencies.considerateMode,
   });
+  app.addHook("onClose", async () => service.closeReplayAnalyses());
 
   await app.register(websocket);
 
@@ -315,6 +451,53 @@ export async function createApp(
     });
   });
 
+  app.post("/api/games/:gameId/chat/stream", async (request, reply) => {
+    const body = objectBody(request);
+    if (typeof body.message !== "string") {
+      throw new ServiceError(400, "INVALID_CHAT_MESSAGE", "message must be a string");
+    }
+    if (!Number.isInteger(body.expectedBoardVersion)) {
+      throw new ServiceError(
+        400,
+        "INVALID_BOARD_VERSION",
+        "expectedBoardVersion is required",
+      );
+    }
+    await sendCompanionSse(request, reply, (signal) =>
+      service.chatStream({
+        gameId: gameIdParam(request),
+        message: body.message as string,
+        expectedBoardVersion: body.expectedBoardVersion as number,
+        signal,
+      })
+    );
+  });
+
+  app.post("/api/games/:gameId/replay/analysis", async (request, reply) => {
+    const body = objectBody(request);
+    const unexpected = Object.keys(body).filter((key) => key !== "force");
+    if (
+      unexpected.length > 0 ||
+      (body.force !== undefined && typeof body.force !== "boolean")
+    ) {
+      throw new ServiceError(
+        400,
+        "INVALID_REPLAY_ANALYSIS_REQUEST",
+        "Replay analysis accepts only an optional boolean force field",
+      );
+    }
+    return reply.code(202).send(
+      service.startReplayAnalysis(
+        gameIdParam(request),
+        body.force === true,
+      ),
+    );
+  });
+
+  app.get("/api/games/:gameId/replay/analysis", async (request) =>
+    service.replayAnalysisReport(gameIdParam(request)),
+  );
+
   app.post("/api/games/:gameId/replay/chat", async (request) => {
     const body = objectBody(request);
     const allowed = new Set(["message", "frameIndex", "recentDiscussion"]);
@@ -334,6 +517,30 @@ export async function createApp(
       frameIndex: body.frameIndex,
       recentDiscussion: body.recentDiscussion,
     });
+  });
+
+  app.post("/api/games/:gameId/replay/chat/stream", async (request, reply) => {
+    const body = objectBody(request);
+    const allowed = new Set(["message", "frameIndex", "recentDiscussion"]);
+    const unexpected = Object.keys(body).filter((key) => !allowed.has(key));
+    if (unexpected.length > 0) {
+      throw new ServiceError(
+        400,
+        unexpected.includes("fen")
+          ? "REPLAY_FEN_NOT_ACCEPTED"
+          : "INVALID_REPLAY_CHAT_FIELD",
+        "Replay board context is derived by the server; do not send board fields",
+      );
+    }
+    await sendCompanionSse(request, reply, (signal) =>
+      service.replayChatStream({
+        gameId: gameIdParam(request),
+        message: body.message,
+        frameIndex: body.frameIndex,
+        recentDiscussion: body.recentDiscussion,
+        signal,
+      })
+    );
   });
 
   app.post("/api/games/:gameId/undo", async (request) => {

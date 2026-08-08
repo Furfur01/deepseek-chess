@@ -35,8 +35,11 @@ export type TimelineMessage = {
   boardVersion?: number;
   move?: string;
   pending?: boolean;
+  streamProvisional?: boolean;
+  reasoning?: string;
   replayDiscussion?: boolean;
   replayFrameIndex?: number;
+  localFallback?: boolean;
   createdAt: string;
 };
 
@@ -56,6 +59,117 @@ export type ReplayChatReply = {
   content: string;
   expression: Expression;
   usedFallback: boolean;
+};
+
+export type ChatStreamMode = "active" | "replay";
+
+export type ChatStreamMeta = {
+  requestId: string;
+  mode: ChatStreamMode;
+  gameId: string;
+  boardVersion: number;
+  frameIndex?: number;
+  totalFrames?: number;
+  userMessage?: TimelineMessage;
+};
+
+export type ChatStreamResult = {
+  requestId: string;
+  mode: ChatStreamMode;
+  gameId: string;
+  boardVersion: number;
+  frameIndex?: number;
+  totalFrames?: number;
+  fen?: string;
+  turn?: "red" | "black";
+  content: string;
+  reasoning: string;
+  expression: Expression;
+  usedFallback: boolean;
+  reasoningTruncated: boolean;
+  upstreamComplete: boolean;
+  userMessage?: TimelineMessage;
+  companionMessage?: TimelineMessage;
+  legacySnapshot?: GameSnapshot;
+};
+
+export type ReplayAnalysisState =
+  | "queued"
+  | "running"
+  | "complete"
+  | "degraded"
+  | "failed"
+  | "stale";
+
+export type ReplayMoveClassification =
+  | "best"
+  | "excellent"
+  | "good"
+  | "inaccuracy"
+  | "mistake"
+  | "blunder";
+
+export type ReplayAnalysisScore = { cp: number } | { mate: number };
+
+export type ReplayAnalysisWdl = {
+  win: number;
+  draw: number;
+  loss: number;
+};
+
+export type ReplayAnalysisLine = {
+  rank: number;
+  move: string;
+  moveNotation: string;
+  score: ReplayAnalysisScore;
+  wdl: ReplayAnalysisWdl;
+  pv: Array<{ iccs: string; notation: string }>;
+};
+
+export type ReplayAnalysisPosition = {
+  frameIndex: number;
+  turn: "red" | "black";
+  depth: number | null;
+  seldepth?: number;
+  nodes?: number;
+  timeMs?: number;
+  score: ReplayAnalysisScore | null;
+  wdl: ReplayAnalysisWdl | null;
+  lines: ReplayAnalysisLine[];
+};
+
+export type ReplayAnalyzedMove = {
+  frameIndex: number;
+  iccs: string;
+  notation: string;
+  side: "red" | "black";
+  lossCp?: number;
+  lossExpectedPoints?: number;
+  classification: ReplayMoveClassification;
+  bestMove?: string;
+  bestMoveNotation?: string;
+};
+
+export type ReplayAnalysisReport = {
+  gameId: string;
+  analysisId: string;
+  revision: number;
+  boardVersion: number;
+  state: ReplayAnalysisState;
+  analyzedFrames: number;
+  totalFrames: number;
+  positions: ReplayAnalysisPosition[];
+  moves: ReplayAnalyzedMove[];
+  summary: Record<
+    "red" | "black",
+    Record<ReplayMoveClassification, number>
+  >;
+  reason?:
+    | "PIKAFISH_DISABLED"
+    | "PIKAFISH_UNAVAILABLE"
+    | "ANALYSIS_ERROR"
+    | "MAINLINE_CHANGED"
+    | "SHUTDOWN";
 };
 
 export type GameSnapshot = {

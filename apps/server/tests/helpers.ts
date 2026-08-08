@@ -2,6 +2,7 @@ import type {
   ChatReplyInput,
   CompanionMoveContext,
   CompanionProviderPort,
+  CompanionProviderStream,
   CoreMoveResult,
   CorePosition,
   CoreSelection,
@@ -119,6 +120,41 @@ export class FakeProvider implements CompanionProviderPort {
       content: `复盘第 ${input.frame.frameIndex} 手：${input.message}`,
       expression: "thinking",
       usedFallback: false,
+    };
+  }
+
+  async *streamChatReply(
+    input: ChatReplyInput,
+    _config: ProviderConfig,
+    signal?: AbortSignal,
+  ): CompanionProviderStream {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    yield { type: "reasoning-delta", delta: "先理解用户刚才的话。" };
+    yield { type: "content-delta", delta: `我听见了：${input.message}` };
+    return {
+      content: `我听见了：${input.message}`,
+      expression: "happy",
+      usedFallback: false,
+      reasoningTruncated: false,
+      upstreamComplete: true,
+    };
+  }
+
+  async *streamReplayChatReply(
+    input: ReplayChatReplyInput,
+    _config: ProviderConfig,
+    signal?: AbortSignal,
+  ): CompanionProviderStream {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    yield { type: "reasoning-delta", delta: "先核对当前复盘帧。" };
+    const content = `复盘第 ${input.frame.frameIndex} 手：${input.message}`;
+    yield { type: "content-delta", delta: content };
+    return {
+      content,
+      expression: "thinking",
+      usedFallback: false,
+      reasoningTruncated: false,
+      upstreamComplete: true,
     };
   }
 }

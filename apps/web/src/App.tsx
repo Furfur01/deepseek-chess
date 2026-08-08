@@ -1,14 +1,26 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api, subscribeToGame } from "./api";
+import type { BoardMotionPosition } from "./board-motion";
 import { Board } from "./components/Board";
 import { CompanionPanel } from "./components/CompanionPanel";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { Drawer } from "./components/Drawer";
 import { ReplayControls } from "./components/ReplayControls";
+import {
+  ReplayAnalysisPanel,
+  type BoundReplayBoardHint,
+} from "./components/ReplayAnalysisPanel";
 import { ReplayDrawerContent } from "./components/ReplayDrawerContent";
 import { ThemeSwitcher } from "./components/ThemeSwitcher";
 import { buildReplayFrame, clampReplayIndex, qualitativeMoveReview } from "./replay";
-import { replayReplyMatches, toReplayDiscussionTurns } from "./replay-chat";
+import { toReplayDiscussionTurns } from "./replay-chat";
+import {
+  INITIAL_CHAT_STREAM_STATE,
+  chatRequestIdentityMatches,
+  reduceChatStream,
+  type ChatStreamState,
+  type ChatStreamUpdate,
+} from "./chat-stream";
 import {
   DEFAULT_PIKAFISH_SETTINGS,
   PIKAFISH_LIMITS,
@@ -33,6 +45,8 @@ import {
 } from "./types";
 
 type DrawerName = "record" | "memory" | "settings" | null;
+
+type MessageAnnotation = Pick<TimelineMessage, "reasoning" | "localFallback">;
 
 type ReplaySession =
   | {
@@ -82,6 +96,31 @@ function readTheme(): ThemeName {
   return value === "night" || value === "manga" ? value : "sea";
 }
 
+function streamDraftMessage(
+  base: TimelineMessage,
+  state: ChatStreamState,
+): TimelineMessage {
+  return {
+    ...base,
+    text: state.content,
+    reasoning: state.reasoning || undefined,
+    expression: state.expression ?? base.expression ?? "thinking",
+    localFallback: state.usedFallback || undefined,
+    pending: state.pending,
+  };
+}
+
+function upsertTimelineMessage(
+  messages: TimelineMessage[],
+  message: TimelineMessage,
+) {
+  const index = messages.findIndex((candidate) => candidate.id === message.id);
+  if (index < 0) return [...messages, message];
+  return messages.map((candidate, candidateIndex) =>
+    candidateIndex === index ? message : candidate,
+  );
+}
+
 export default function App() {
   const [theme, setTheme] = useState<ThemeName>(readTheme);
   const [game, setGame] = useState<GameSnapshot>(FALLBACK_GAME);
@@ -100,17 +139,29 @@ export default function App() {
     fallbackPikafishStatus,
   );
   const [replay, setReplay] = useState<ReplaySession | null>(null);
+  const [replayBoardHint, setReplayBoardHint] = useState<BoundReplayBoardHint | null>(null);
   const [replayDiscussion, setReplayDiscussion] = useState<TimelineMessage[]>([]);
   const [replayChatBusy, setReplayChatBusy] = useState(false);
   const [replayChatError, setReplayChatError] = useState<string | null>(null);
+  const [liveChatDraft, setLiveChatDraft] = useState<TimelineMessage | null>(null);
+  const [messageAnnotations, setMessageAnnotations] = useState<Record<string, MessageAnnotation>>({});
   const [archive, setArchive] = useState<GameArchiveItem[]>([]);
   const [archiveLoading, setArchiveLoading] = useState(false);
   const [loadingGameId, setLoadingGameId] = useState<string | null>(null);
   const lastSequence = useRef(0);
   const historyLoadSequence = useRef(0);
   const historyLoadAbort = useRef<AbortController | null>(null);
+  const liveChatAbort = useRef<AbortController | null>(null);
+  const liveChatRequestSequence = useRef(0);
+  const liveChatExpectedIdentity = useRef<{ gameId: string; boardVersion: number } | null>(null);
   const replayChatAbort = useRef<AbortController | null>(null);
   const replayChatRequestSequence = useRef(0);
+  const replayChatExpectedIdentity = useRef<{
+    gameId: string;
+    boardVersion: number;
+    sessionId: number;
+    frameIndex: number;
+  } | null>(null);
   const replaySessionSequence = useRef(0);
 
   useEffect(() => {
@@ -120,6 +171,8 @@ export default function App() {
   useEffect(() => () => {
     historyLoadSequence.current += 1;
     historyLoadAbort.current?.abort();
+    liveChatRequestSequence.current += 1;
+    liveChatAbort.current?.abort();
     replayChatRequestSequence.current += 1;
     replayChatAbort.current?.abort();
   }, []);
@@ -205,6 +258,36 @@ export default function App() {
     };
   }, [game.id]);
 
+  const previousGameId = useRef(game.id);
+  useEffect(() => {
+    if (previousGameId.current === game.id) return;
+    previousGameId.current = game.id;
+    const hadLiveRequest = liveChatAbort.current !== null;
+    liveChatRequestSequence.current += 1;
+    liveChatAbort.current?.abort();
+    liveChatAbort.current = null;
+    liveChatExpectedIdentity.current = null;
+    setLiveChatDraft(null);
+    setMessageAnnotations({});
+    if (hadLiveRequest) setBusy(false);
+  }, [game.id]);
+
+  useEffect(() => {
+    const expected = liveChatExpectedIdentity.current;
+    if (
+      !expected ||
+      (expected.gameId === game.id && expected.boardVersion === game.boardVersion)
+    ) {
+      return;
+    }
+    liveChatRequestSequence.current += 1;
+    liveChatAbort.current?.abort();
+    liveChatAbort.current = null;
+    liveChatExpectedIdentity.current = null;
+    setLiveChatDraft(null);
+    setBusy(false);
+  }, [game.id, game.boardVersion]);
+
   useEffect(() => {
     if (!replay || replay.source === "history") return;
     if (replay.gameId !== game.id) {
@@ -223,13 +306,36 @@ export default function App() {
   const displayGame = replayFrame?.snapshot ?? game;
   const isReplaying = replay !== null;
   const replayIdentity = replay
-    ? { sessionId: replay.sessionId, gameId: replay.gameId, frameIndex: replay.index }
+    ? {
+        sessionId: replay.sessionId,
+        gameId: replay.gameId,
+        frameIndex: replay.index,
+        boardVersion: replayGame.boardVersion,
+      }
     : null;
   const replayIdentityRef = useRef(replayIdentity);
   replayIdentityRef.current = replayIdentity;
+  const gameIdentityRef = useRef({ gameId: game.id, boardVersion: game.boardVersion });
+  gameIdentityRef.current = { gameId: game.id, boardVersion: game.boardVersion };
+
+  useEffect(() => {
+    const expected = replayChatExpectedIdentity.current;
+    if (!expected || chatRequestIdentityMatches(expected, replayIdentity)) return;
+    cancelReplayChatRequest();
+  }, [
+    replay?.sessionId,
+    replay?.gameId,
+    replay?.index,
+    replayGame.boardVersion,
+  ]);
   const latestReplayReply = [...replayDiscussion]
     .reverse()
     .find((message) => message.role === "companion");
+  const annotatedLiveMessages = displayGame.messages.map((message) =>
+    messageAnnotations[message.id]
+      ? { ...message, ...messageAnnotations[message.id] }
+      : message,
+  );
   const companionDisplayGame = isReplaying
     ? {
         ...displayGame,
@@ -237,7 +343,14 @@ export default function App() {
         expression: latestReplayReply?.expression ?? displayGame.expression,
         statusText: "陪你把这一手慢慢看清楚",
       }
-    : displayGame;
+    : {
+        ...displayGame,
+        messages: liveChatDraft
+          ? [...annotatedLiveMessages, liveChatDraft]
+          : annotatedLiveMessages,
+        expression: liveChatDraft?.expression ?? displayGame.expression,
+        statusText: liveChatDraft?.pending ? "把想法一点点说给你听" : displayGame.statusText,
+      };
 
   useEffect(() => {
     if (!replay?.playing) return;
@@ -353,26 +466,147 @@ export default function App() {
   }
 
   async function handleChat(text: string) {
-    if (isReplaying) return;
+    if (isReplaying || busy) return;
     if (!connected) {
       setToast("本地服务未连接，消息还不能送达。");
       return;
     }
+
+    const identity = { gameId: game.id, boardVersion: game.boardVersion };
+    const requestId = ++liveChatRequestSequence.current;
+    const controller = new AbortController();
+    liveChatAbort.current?.abort();
+    liveChatAbort.current = controller;
+    liveChatExpectedIdentity.current = identity;
     const now = new Date().toISOString();
+    const optimisticUserId = `optimistic-chat-${requestId}`;
+    const draftBase: TimelineMessage = {
+      id: `live-companion-${requestId}`,
+      role: "companion",
+      text: "",
+      expression: "thinking",
+      pending: true,
+      streamProvisional: true,
+      createdAt: now,
+    };
+    let streamState = { ...INITIAL_CHAT_STREAM_STATE };
+    let metaReceived = false;
+    const requestIsCurrent = () => {
+      const currentIdentity = gameIdentityRef.current;
+      return (
+        !controller.signal.aborted &&
+        requestId === liveChatRequestSequence.current &&
+        chatRequestIdentityMatches(identity, currentIdentity)
+      );
+    };
+
     setGame((current) => ({
       ...current,
       messages: [
         ...current.messages,
-        { id: `optimistic-${Date.now()}`, role: "user", text, createdAt: now },
+        { id: optimisticUserId, role: "user", text, createdAt: now },
       ],
     }));
+    setLiveChatDraft(streamDraftMessage(draftBase, streamState));
     setBusy(true);
     try {
-      setGame(await api.chat(game.id, text));
+      const result = await api.chatStream(
+        identity.gameId,
+        text,
+        identity.boardVersion,
+        {
+          onMeta: (meta) => {
+            if (!requestIsCurrent()) return;
+            metaReceived = true;
+            if (!meta.userMessage) return;
+            setGame((current) => {
+              if (current.id !== identity.gameId) return current;
+              const withoutOptimistic = current.messages.filter(
+                (message) => message.id !== optimisticUserId,
+              );
+              return {
+                ...current,
+                messages: upsertTimelineMessage(withoutOptimistic, meta.userMessage!),
+              };
+            });
+          },
+          onUpdate: (update: ChatStreamUpdate) => {
+            if (!requestIsCurrent()) return;
+            streamState = reduceChatStream(streamState, update);
+            setLiveChatDraft(streamDraftMessage(draftBase, streamState));
+          },
+        },
+        controller.signal,
+      );
+      if (
+        !requestIsCurrent() ||
+        result.mode !== "active" ||
+        result.gameId !== identity.gameId ||
+        result.boardVersion !== identity.boardVersion
+      ) {
+        return;
+      }
+
+      const companionMessage = result.companionMessage ?? {
+        id: `live-final-${requestId}`,
+        role: "companion" as const,
+        text: result.content,
+        expression: result.expression,
+        createdAt: new Date().toISOString(),
+      };
+      const finalCompanion: TimelineMessage = {
+        ...companionMessage,
+        text: result.content,
+        expression: result.expression,
+        reasoning: result.reasoning || undefined,
+        localFallback: result.usedFallback,
+        pending: false,
+        streamProvisional: undefined,
+      };
+      setMessageAnnotations((current) => ({
+        ...current,
+        [finalCompanion.id]: {
+          reasoning: finalCompanion.reasoning,
+          localFallback: finalCompanion.localFallback,
+        },
+      }));
+      setGame((current) => {
+        if (current.id !== identity.gameId) return current;
+        const base = result.legacySnapshot?.id === identity.gameId
+          ? result.legacySnapshot
+          : current;
+        let messages = base.messages.filter(
+          (message) => message.id !== optimisticUserId,
+        );
+        if (result.userMessage) {
+          messages = upsertTimelineMessage(messages, result.userMessage);
+        }
+        messages = upsertTimelineMessage(messages, finalCompanion);
+        return {
+          ...base,
+          messages,
+          expression: result.expression,
+        };
+      });
+      setLiveChatDraft(null);
     } catch (error) {
+      if (!requestIsCurrent()) return;
+      setLiveChatDraft(null);
+      if (!metaReceived) {
+        setGame((current) => ({
+          ...current,
+          messages: current.messages.filter(
+            (message) => message.id !== optimisticUserId,
+          ),
+        }));
+      }
       setToast(error instanceof Error ? error.message : "消息没有送达");
     } finally {
-      setBusy(false);
+      if (requestId === liveChatRequestSequence.current) {
+        liveChatAbort.current = null;
+        liveChatExpectedIdentity.current = null;
+        setBusy(false);
+      }
     }
   }
 
@@ -380,6 +614,10 @@ export default function App() {
     replayChatRequestSequence.current += 1;
     replayChatAbort.current?.abort();
     replayChatAbort.current = null;
+    replayChatExpectedIdentity.current = null;
+    setReplayDiscussion((current) =>
+      current.filter((message) => !message.streamProvisional),
+    );
     setReplayChatBusy(false);
     setReplayChatError(null);
   }
@@ -408,6 +646,7 @@ export default function App() {
     const controller = new AbortController();
     replayChatAbort.current?.abort();
     replayChatAbort.current = controller;
+    replayChatExpectedIdentity.current = identity;
     setReplayChatBusy(true);
     setReplayChatError(null);
 
@@ -420,7 +659,23 @@ export default function App() {
       replayFrameIndex: identity.frameIndex,
       createdAt: now,
     };
-    setReplayDiscussion((current) => [...current, userMessage]);
+    const companionDraftBase: TimelineMessage = {
+      id: `replay-companion-${identity.sessionId}-${requestId}`,
+      role: "companion",
+      text: "",
+      expression: "thinking",
+      pending: true,
+      streamProvisional: true,
+      replayDiscussion: true,
+      replayFrameIndex: identity.frameIndex,
+      createdAt: now,
+    };
+    let streamState = { ...INITIAL_CHAT_STREAM_STATE };
+    setReplayDiscussion((current) => [
+      ...current,
+      userMessage,
+      streamDraftMessage(companionDraftBase, streamState),
+    ]);
 
     const recentDiscussion = toReplayDiscussionTurns(
       replayDiscussion,
@@ -428,11 +683,32 @@ export default function App() {
     );
 
     try {
-      const reply = await api.replayChat(
+      const requestIsCurrent = () => {
+        const currentIdentity = replayIdentityRef.current;
+        return (
+          !controller.signal.aborted &&
+          requestId === replayChatRequestSequence.current &&
+          chatRequestIdentityMatches(identity, currentIdentity)
+        );
+      };
+      const reply = await api.replayChatStream(
         identity.gameId,
         identity.frameIndex,
         text,
         recentDiscussion,
+        identity.boardVersion,
+        {
+          onUpdate: (update: ChatStreamUpdate) => {
+            if (!requestIsCurrent()) return;
+            streamState = reduceChatStream(streamState, update);
+            const draft = streamDraftMessage(companionDraftBase, streamState);
+            setReplayDiscussion((current) =>
+              current.map((message) =>
+                message.id === companionDraftBase.id ? draft : message,
+              ),
+            );
+          },
+        },
         controller.signal,
       );
       const currentIdentity = replayIdentityRef.current;
@@ -442,40 +718,59 @@ export default function App() {
         !currentIdentity ||
         currentIdentity.sessionId !== identity.sessionId ||
         currentIdentity.gameId !== identity.gameId ||
-        currentIdentity.frameIndex !== identity.frameIndex
+        currentIdentity.frameIndex !== identity.frameIndex ||
+        currentIdentity.boardVersion !== identity.boardVersion
       ) {
         return;
       }
-      if (!replayReplyMatches(reply, identity)) {
+      if (
+        reply.mode !== "replay" ||
+        reply.gameId !== identity.gameId ||
+        reply.frameIndex !== identity.frameIndex ||
+        reply.boardVersion !== identity.boardVersion
+      ) {
         setReplayChatError("她的回复对应不上这一手，已经替你拦下了。请再问一次。");
+        setReplayDiscussion((current) =>
+          current.filter((message) => message.id !== companionDraftBase.id),
+        );
         return;
       }
-      setReplayDiscussion((current) => [
-        ...current,
-        {
-          id: `replay-companion-${identity.sessionId}-${requestId}`,
-          role: "companion",
-          text: reply.content,
-          expression: reply.expression,
-          replayDiscussion: true,
-          replayFrameIndex: identity.frameIndex,
-          createdAt: new Date().toISOString(),
-        },
-      ]);
+      const finalMessage: TimelineMessage = {
+        ...companionDraftBase,
+        text: reply.content,
+        reasoning: reply.reasoning || undefined,
+        expression: reply.expression,
+        pending: false,
+        streamProvisional: undefined,
+        localFallback: reply.usedFallback,
+        createdAt: new Date().toISOString(),
+      };
+      setReplayDiscussion((current) =>
+        current.map((message) =>
+          message.id === companionDraftBase.id ? finalMessage : message,
+        ),
+      );
     } catch (error) {
       const currentIdentity = replayIdentityRef.current;
       if (
         controller.signal.aborted ||
         requestId !== replayChatRequestSequence.current ||
         !currentIdentity ||
-        currentIdentity.sessionId !== identity.sessionId
+        currentIdentity.sessionId !== identity.sessionId ||
+        currentIdentity.gameId !== identity.gameId ||
+        currentIdentity.frameIndex !== identity.frameIndex ||
+        currentIdentity.boardVersion !== identity.boardVersion
       ) {
         return;
       }
+      setReplayDiscussion((current) =>
+        current.filter((message) => message.id !== companionDraftBase.id),
+      );
       setReplayChatError(error instanceof Error ? error.message : "她刚才没答上来，再问一次吧。");
     } finally {
       if (requestId === replayChatRequestSequence.current) {
         replayChatAbort.current = null;
+        replayChatExpectedIdentity.current = null;
         setReplayChatBusy(false);
       }
     }
@@ -671,9 +966,48 @@ export default function App() {
     });
   }
 
+  function focusReplayChat() {
+    setReplay((current) => current ? { ...current, playing: false } : current);
+    window.requestAnimationFrame(() => {
+      const input = document.getElementById("message-input");
+      if (input instanceof HTMLTextAreaElement) input.focus();
+    });
+  }
+
   const currentReplayMove = replayFrame?.move;
   const latestMove = isReplaying ? currentReplayMove : game.moves.at(-1);
   const replayReview = currentReplayMove ? qualitativeMoveReview(currentReplayMove) : undefined;
+  const boardMotionPosition = useMemo<BoardMotionPosition>(
+    () => ({
+      scope: replay
+        ? `replay:${replay.sessionId}:${replay.gameId}`
+        : `live:${game.id}`,
+      mode: isReplaying ? "replay" : "play",
+      index: isReplaying ? replayFrame?.index ?? 0 : game.moves.length,
+      fen: displayGame.fen,
+      timeline: isReplaying ? replayGame.moves : game.moves,
+    }),
+    [
+      displayGame.fen,
+      game.id,
+      game.moves,
+      isReplaying,
+      replay?.gameId,
+      replay?.sessionId,
+      replayFrame?.index,
+      replayGame.moves,
+    ],
+  );
+  const activeReplayBoardHint = replay && replayBoardHint &&
+    replayBoardHint.gameId === replay.gameId &&
+    replayBoardHint.sessionId === replay.sessionId &&
+    replayBoardHint.boardVersion === replayGame.boardVersion &&
+    replayBoardHint.frameIndex === replayFrame?.index &&
+    (replayFrame.index === 0
+      ? replayBoardHint.playedMove === null
+      : replayBoardHint.playedMove === currentReplayMove?.iccs)
+    ? replayBoardHint
+    : null;
   const turnLabel =
     isReplaying
       ? `复盘 · ${replayFrame?.index ?? 0}/${replayFrame?.total ?? 0} 手`
@@ -747,6 +1081,8 @@ export default function App() {
             turn={displayGame.turn}
             legalMoves={isReplaying ? [] : game.legalMoves}
             lastMove={isReplaying ? currentReplayMove?.iccs : game.lastMove}
+            motionPosition={boardMotionPosition}
+            reviewHint={activeReplayBoardHint}
             disabled={busy || !connected || isReplaying || game.status !== "playing"}
             mode={isReplaying ? "replay" : "play"}
             replayLabel={isReplaying ? `第 ${replayFrame?.index ?? 0}/${replayFrame?.total ?? 0} 手` : undefined}
@@ -754,19 +1090,32 @@ export default function App() {
           />
 
           {isReplaying && replayFrame && replay ? (
-            <ReplayControls
-              index={replayFrame.index}
-              total={replayFrame.total}
-              playing={replay.playing}
-              moveLabel={currentReplayMove?.notation ?? "开局位置"}
-              reviewLabel={replayReview?.label}
-              reviewTone={replayReview?.tone}
-              sourceLabel={replay.source === "history" ? `往局 · ${new Date(replayGame.createdAt).toLocaleDateString("zh-CN")}` : "本局复盘"}
-              onSeek={seekReplay}
-              onTogglePlay={toggleReplay}
-              onOpenRecord={() => void openDrawer("record")}
-              onExit={exitReplay}
-            />
+            <div className="replay-session-tools">
+              <ReplayAnalysisPanel
+                gameId={replay.gameId}
+                boardVersion={replayGame.boardVersion}
+                sessionId={replay.sessionId}
+                userColor={replayGame.userColor}
+                index={replayFrame.index}
+                actualMove={currentReplayMove?.iccs}
+                onSeek={seekReplay}
+                onAskDs={focusReplayChat}
+                onBoardHintChange={setReplayBoardHint}
+              />
+              <ReplayControls
+                index={replayFrame.index}
+                total={replayFrame.total}
+                playing={replay.playing}
+                moveLabel={currentReplayMove?.notation ?? "开局位置"}
+                reviewLabel={replayReview?.label}
+                reviewTone={replayReview?.tone}
+                sourceLabel={replay.source === "history" ? `往局 · ${new Date(replayGame.createdAt).toLocaleDateString("zh-CN")}` : "本局复盘"}
+                onSeek={seekReplay}
+                onTogglePlay={toggleReplay}
+                onOpenRecord={() => void openDrawer("record")}
+                onExit={exitReplay}
+              />
+            </div>
           ) : (
             <div className="game-controls">
               <button type="button" disabled={busy || !connected || game.moves.length === 0} onClick={() => void undo()}>

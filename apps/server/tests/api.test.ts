@@ -5,8 +5,30 @@ import { createApp } from "../src/app.ts";
 import { MemoryProviderCredentialStore } from "../src/credentials.ts";
 import { CompanionDatabase } from "../src/database.ts";
 import { ProviderCatalogError } from "../src/provider.ts";
-import type { ProviderModelCatalogPort } from "../src/types.ts";
+import type {
+  ChatReplyInput,
+  CompanionProviderStream,
+  ProviderConfig,
+  ProviderModelCatalogPort,
+} from "../src/types.ts";
 import { FakeCore, FakeProvider } from "./helpers.ts";
+
+function parseSse(body: string): Array<{ event: string; data: Record<string, unknown> }> {
+  return body
+    .split(/\r?\n\r?\n/u)
+    .map((block) => block.trim())
+    .filter(Boolean)
+    .map((block) => {
+      const lines = block.split(/\r?\n/u);
+      const event = lines.find((line) => line.startsWith("event: "))?.slice(7);
+      const data = lines.find((line) => line.startsWith("data: "))?.slice(6);
+      assert.ok(event && data, `invalid SSE block: ${block}`);
+      return {
+        event,
+        data: JSON.parse(data) as Record<string, unknown>,
+      };
+    });
+}
 
 test("REST API covers game lifecycle, memory CRUD, and provider settings", async () => {
   const database = new CompanionDatabase(":memory:");
@@ -187,6 +209,153 @@ test("REST API covers game lifecycle, memory CRUD, and provider settings", async
       credentialStore.status("http://127.0.0.1:11434/v1").configured,
       false,
     );
+  } finally {
+    await app.close();
+    database.close();
+  }
+});
+
+test("chat and replay SSE expose safe dual channels and retain old final shapes", async () => {
+  const database = new CompanionDatabase(":memory:");
+  const { app } = await createApp({
+    database,
+    core: new FakeCore(),
+    provider: new FakeProvider(),
+  });
+  try {
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/games",
+      payload: {},
+    });
+    const gameId = created.json().game.id as string;
+
+    const missingVersion = await app.inject({
+      method: "POST",
+      url: `/api/games/${gameId}/chat/stream`,
+      payload: { message: "缺少版本。" },
+    });
+    assert.equal(missingVersion.statusCode, 400);
+    assert.equal(missingVersion.json().error.code, "INVALID_BOARD_VERSION");
+
+    const staleVersion = await app.inject({
+      method: "POST",
+      url: `/api/games/${gameId}/chat/stream`,
+      payload: { message: "过期版本。", expectedBoardVersion: 1 },
+    });
+    assert.equal(staleVersion.statusCode, 409);
+    assert.equal(staleVersion.json().error.code, "BOARD_VERSION_CONFLICT");
+    assert.ok(database.listMessages(gameId).every(
+      (message) => message.content !== "过期版本。",
+    ));
+
+    const active = await app.inject({
+      method: "POST",
+      url: `/api/games/${gameId}/chat/stream`,
+      headers: { accept: "text/event-stream" },
+      payload: { message: "今天想多聊一会儿。", expectedBoardVersion: 0 },
+    });
+    assert.equal(active.statusCode, 200);
+    assert.match(active.headers["content-type"] ?? "", /text\/event-stream/u);
+    const activeEvents = parseSse(active.body);
+    assert.deepEqual(
+      activeEvents.map((entry) => entry.event),
+      ["meta", "reasoning-delta", "content-delta", "done"],
+    );
+    const activeRequestId = activeEvents[0].data.requestId;
+    assert.ok(typeof activeRequestId === "string" && activeRequestId.length > 0);
+    assert.ok(activeEvents.every((entry) => entry.data.requestId === activeRequestId));
+    assert.equal(activeEvents[0].data.mode, "active");
+    assert.equal(activeEvents[1].data.delta, "先理解用户刚才的话。");
+    assert.equal(activeEvents[3].data.usedFallback, false);
+    assert.equal(activeEvents[3].data.upstreamComplete, true);
+    assert.equal(
+      (activeEvents[3].data.companionMessage as { content?: string }).content,
+      "我听见了：今天想多聊一会儿。",
+    );
+    assert.doesNotMatch(active.body, /verifiedFen|trustedContext|relationshipSummary/u);
+    assert.deepEqual(
+      database
+        .listMessages(gameId)
+        .slice(-2)
+        .map((message) => message.content),
+      ["今天想多聊一会儿。", "我听见了：今天想多聊一会儿。"],
+    );
+    assert.doesNotMatch(
+      JSON.stringify(database.listMessages(gameId)),
+      /先理解用户刚才的话/u,
+    );
+
+    const replay = await app.inject({
+      method: "POST",
+      url: `/api/games/${gameId}/replay/chat/stream`,
+      headers: { accept: "text/event-stream" },
+      payload: {
+        message: "开局时你在想什么？",
+        frameIndex: 0,
+        recentDiscussion: [],
+      },
+    });
+    assert.equal(replay.statusCode, 200);
+    const replayEvents = parseSse(replay.body);
+    assert.deepEqual(
+      replayEvents.map((entry) => entry.event),
+      ["meta", "reasoning-delta", "content-delta", "done"],
+    );
+    const replayDone = replayEvents.at(-1)!.data;
+    assert.equal(replayDone.gameId, gameId);
+    assert.equal(replayDone.frameIndex, 0);
+    assert.equal(replayDone.fen, "fake:0:red");
+    assert.equal(replayDone.turn, "red");
+    assert.doesNotMatch(replay.body, /verifiedFrame|verifiedEngineAnalysis/u);
+
+    const rejected = await app.inject({
+      method: "POST",
+      url: `/api/games/${gameId}/replay/chat/stream`,
+      payload: { message: "伪造", frameIndex: 0, fen: "client-fen" },
+    });
+    assert.equal(rejected.statusCode, 400);
+    assert.equal(rejected.json().error.code, "REPLAY_FEN_NOT_ACCEPTED");
+  } finally {
+    await app.close();
+    database.close();
+  }
+});
+
+test("SSE errors retain request identity without leaking provider diagnostics", async () => {
+  class LeakyFailureProvider extends FakeProvider {
+    override async *streamChatReply(
+      _input: ChatReplyInput,
+      _config: ProviderConfig,
+    ): CompanionProviderStream {
+      throw new Error("upstream raw body and api-only-secret");
+    }
+  }
+  const database = new CompanionDatabase(":memory:");
+  const { app } = await createApp({
+    database,
+    core: new FakeCore(),
+    provider: new LeakyFailureProvider(),
+  });
+  try {
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/games",
+      payload: {},
+    });
+    const gameId = created.json().game.id as string;
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/games/${gameId}/chat/stream`,
+      payload: { message: "测试错误。", expectedBoardVersion: 0 },
+    });
+    assert.equal(response.statusCode, 200);
+    const events = parseSse(response.body);
+    assert.deepEqual(events.map((entry) => entry.event), ["meta", "error"]);
+    assert.equal(events[1].data.requestId, events[0].data.requestId);
+    assert.equal(events[1].data.code, "STREAM_FAILED");
+    assert.equal(events[1].data.retryable, true);
+    assert.doesNotMatch(response.body, /api-only-secret|upstream raw body/u);
   } finally {
     await app.close();
     database.close();

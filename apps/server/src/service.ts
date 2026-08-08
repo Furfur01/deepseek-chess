@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import {
   reduceChatAffect,
   reduceMoveAffect,
@@ -15,6 +17,8 @@ import {
   type ChatReplyInput,
   type Color,
   type CompanionProviderPort,
+  type CompanionProviderStream,
+  type CompanionProviderStreamResult,
   type CoreMoveResult,
   type EngineGuidanceLine,
   type GameCorePort,
@@ -33,13 +37,16 @@ import {
   type ProviderModelCatalogPort,
   type ProviderConfig,
   type ReplayChatReply,
+  type ReplayChatAnalysisContext,
   type ReplayChatReplyInput,
+  type ReplayAnalysisReport,
   type ReplayDiscussionMessage,
   type ReplayFrameContext,
   type ReplayVerifiedMove,
   type RoundReplyInput,
 } from "./types.ts";
 import { validatePikafishConfig } from "./pikafish-config.ts";
+import { ReplayAnalysisManager } from "./replay-analysis.ts";
 import {
   normalizeProviderBaseUrl,
   OpenAICompatibleModelCatalog,
@@ -77,6 +84,44 @@ export interface GameView {
   messages: PersistedMessage[];
   legalMoves: string[];
 }
+
+export type CompanionHttpStreamEvent =
+  | {
+      type: "meta";
+      data: Record<string, unknown> & {
+        requestId: string;
+        mode: "active" | "replay";
+        gameId: string;
+        boardVersion: number;
+      };
+    }
+  | {
+      type: "reasoning-delta";
+      data: { requestId: string; delta: string };
+    }
+  | {
+      type: "content-delta";
+      data: { requestId: string; delta: string; reset?: boolean };
+    }
+  | {
+      type: "done";
+      data: Record<string, unknown> & {
+        requestId: string;
+        mode: "active" | "replay";
+        gameId: string;
+        boardVersion: number;
+        content: string;
+        usedFallback: boolean;
+        reasoningTruncated: boolean;
+        upstreamComplete: boolean;
+      };
+    };
+
+export type CompanionHttpStream = AsyncGenerator<
+  CompanionHttpStreamEvent,
+  void,
+  void
+>;
 
 interface CompletedRound {
   game: PersistedGame;
@@ -261,6 +306,39 @@ function translatedError(error: unknown): never {
   }
 }
 
+function streamAbortError(): DOMException {
+  return new DOMException("The browser cancelled the chat stream", "AbortError");
+}
+
+async function awaitWithAbort<T>(
+  operation: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return operation;
+  if (signal.aborted) throw streamAbortError();
+  let rejectAbort: ((reason: unknown) => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject;
+  });
+  const onAbort = (): void => rejectAbort?.(streamAbortError());
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await Promise.race([operation, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function closeProviderStream(
+  stream: CompanionProviderStream,
+): Promise<void> {
+  const close = stream.return as unknown as
+    | ((value?: unknown) => Promise<unknown>)
+    | undefined;
+  if (!close) return;
+  await close.call(stream).catch(() => undefined);
+}
+
 function extractAuthorizedMemory(content: string): {
   kind: MemoryRecord["kind"];
   content: string;
@@ -307,6 +385,7 @@ export class CompanionService {
   private readonly provider: CompanionProviderPort;
   private readonly evaluator?: PositionEvaluatorPort;
   private readonly pikafishGuide?: PikafishGuidePort;
+  private readonly replayAnalyses: ReplayAnalysisManager;
   private readonly credentialStore: ProviderCredentialStorePort;
   private readonly modelCatalog: ProviderModelCatalogPort;
   private readonly events: GameEventBus;
@@ -330,6 +409,11 @@ export class CompanionService {
     this.provider = input.provider;
     this.evaluator = input.evaluator;
     this.pikafishGuide = input.pikafishGuide;
+    this.replayAnalyses = new ReplayAnalysisManager({
+      database: input.database,
+      core: input.core,
+      guide: input.pikafishGuide,
+    });
     const configuredBaseUrl = input.database.getProviderConfig().baseUrl;
     this.credentialStore =
       input.credentialStore ??
@@ -671,8 +755,11 @@ export class CompanionService {
       this.database.getProviderConfig(),
     );
     const current = this.database.getGame(input.gameId);
+    const latestChatUser = this.database.latestVisibleChatUserMessage(input.gameId);
     const stale =
-      !current || current.boardVersion !== prepared.providerInput.boardVersion;
+      !current ||
+      current.boardVersion !== prepared.providerInput.boardVersion ||
+      latestChatUser?.id !== prepared.userMessage.id;
     const companionMessage = this.database.addMessage({
       gameId: input.gameId,
       role: "companion",
@@ -699,6 +786,250 @@ export class CompanionService {
       usedFallback: generated.usedFallback,
       stale,
     };
+  }
+
+  async *chatStream(input: {
+    gameId: string;
+    message: string;
+    expectedBoardVersion: number;
+    signal?: AbortSignal;
+  }): CompanionHttpStream {
+    const requestId = randomUUID();
+    const content = input.message.trim();
+    if (!content || content.length > 1000) {
+      throw new ServiceError(
+        400,
+        "INVALID_CHAT_MESSAGE",
+        "Message must contain 1 to 1000 characters",
+      );
+    }
+    if (!Number.isInteger(input.expectedBoardVersion)) {
+      throw new ServiceError(
+        400,
+        "INVALID_BOARD_VERSION",
+        "expectedBoardVersion must be an integer",
+      );
+    }
+    if (input.signal?.aborted) throw streamAbortError();
+
+    const prepared = await this.withGameLock(input.gameId, async () => {
+      const game = this.requireGame(input.gameId);
+      if (game.boardVersion !== input.expectedBoardVersion) {
+        throw new ServiceError(
+          409,
+          "BOARD_VERSION_CONFLICT",
+          "Board version is stale; reload the authoritative game state",
+        );
+      }
+      const userMessage = this.database.addMessage({
+        gameId: game.id,
+        role: "user",
+        kind: "chat",
+        content,
+        boardVersion: game.boardVersion,
+      });
+      const remembered = extractAuthorizedMemory(content);
+      if (remembered) {
+        const duplicate = this.database
+          .listMemories({ kind: remembered.kind, limit: 500 })
+          .some((memory) => memory.content === remembered.content);
+        if (!duplicate) {
+          const memory = this.database.addMemory({
+            ...remembered,
+            sourceGameId: game.id,
+          });
+          this.publishMemoryChange("created", memory);
+        }
+      }
+      const transition = reduceChatAffect(
+        game,
+        content,
+        this.considerateModeEnabled(),
+      );
+      const updated = this.database.updateAffect({
+        gameId: game.id,
+        affect: transition.affect,
+        challengeState: transition.challengeState,
+        distressSignalCount: transition.distressSignalCount,
+        recoveryProgress: transition.recoveryProgress,
+        triggers: transition.triggers,
+      });
+      this.events.publish({
+        type: "chat.message",
+        gameId: game.id,
+        boardVersion: game.boardVersion,
+        payload: { message: userMessage },
+      });
+      const providerInput: ChatReplyInput = {
+        gameId: game.id,
+        boardVersion: game.boardVersion,
+        message: content,
+        fen: game.fen,
+        affect: updated.affect,
+        plan: game.companionPlan,
+        recentMessages: this.database.listMessages(game.id, 20),
+        memories: this.database.listMemories({ limit: 12 }),
+        relationshipSummary: this.database.getRelationshipSummary().summary,
+      };
+      return { userMessage, providerInput };
+    });
+
+    yield {
+      type: "meta",
+      data: {
+        requestId,
+        mode: "active",
+        gameId: input.gameId,
+        boardVersion: prepared.providerInput.boardVersion,
+        userMessage: prepared.userMessage,
+      },
+    };
+
+    const providerStream = this.providerChatStream(
+      prepared.providerInput,
+      this.database.getProviderConfig(),
+      input.signal,
+    );
+    let generated: CompanionProviderStreamResult;
+    try {
+      for (;;) {
+        if (input.signal?.aborted) {
+          throw streamAbortError();
+        }
+        const next = await providerStream.next();
+        if (next.done) {
+          generated = next.value;
+          break;
+        }
+        yield {
+          type: next.value.type,
+          data: {
+            requestId,
+            delta: next.value.delta,
+            ...(next.value.type === "content-delta" && next.value.reset
+              ? { reset: true }
+              : {}),
+          },
+        } as CompanionHttpStreamEvent;
+      }
+    } finally {
+      await closeProviderStream(providerStream);
+    }
+    if (input.signal?.aborted) throw streamAbortError();
+    if (!generated.upstreamComplete && !generated.usedFallback) {
+      throw new ServiceError(
+        502,
+        "INVALID_PROVIDER_STREAM_COMPLETION",
+        "The model service returned an incomplete chat response",
+      );
+    }
+
+    const current = this.database.getGame(input.gameId);
+    const latestChatUser = this.database.latestVisibleChatUserMessage(input.gameId);
+    const stale =
+      !current ||
+      current.boardVersion !== prepared.providerInput.boardVersion ||
+      latestChatUser?.id !== prepared.userMessage.id;
+    const companionMessage = this.database.addMessage({
+      gameId: input.gameId,
+      role: "companion",
+      kind: "chat",
+      content: generated.content,
+      boardVersion: prepared.providerInput.boardVersion,
+      expression: generated.expression,
+      stale,
+    });
+    if (!stale) {
+      this.events.publish({
+        type: "chat.message",
+        gameId: input.gameId,
+        boardVersion: prepared.providerInput.boardVersion,
+        payload: {
+          message: companionMessage,
+          usedFallback: generated.usedFallback,
+        },
+      });
+    }
+    yield {
+      type: "done",
+      data: {
+        requestId,
+        mode: "active",
+        gameId: input.gameId,
+        boardVersion: prepared.providerInput.boardVersion,
+        content: generated.content,
+        expression: generated.expression,
+        usedFallback: generated.usedFallback,
+        stale,
+        reasoningTruncated: generated.reasoningTruncated,
+        upstreamComplete: generated.upstreamComplete,
+        userMessage: prepared.userMessage,
+        companionMessage,
+      },
+    };
+  }
+
+  startReplayAnalysis(gameId: string, force = false): ReplayAnalysisReport {
+    this.requireGame(gameId);
+    try {
+      return this.replayAnalyses.start(gameId, force);
+    } catch {
+      throw new ServiceError(
+        409,
+        "REPLAY_ANALYSIS_MAINLINE_INVALID",
+        "The active replay mainline could not be verified",
+      );
+    }
+  }
+
+  replayAnalysisReport(gameId: string): ReplayAnalysisReport {
+    this.requireGame(gameId);
+    const report = this.replayAnalyses.get(gameId);
+    if (!report) {
+      throw new ServiceError(
+        404,
+        "REPLAY_ANALYSIS_NOT_STARTED",
+        "No replay analysis has been started for this game",
+      );
+    }
+    return report;
+  }
+
+  verifiedReplayAnalysisFrame(
+    gameId: string,
+    frameIndex: number,
+  ): ReplayChatAnalysisContext | null {
+    const report = this.replayAnalyses.get(gameId);
+    if (!report || (report.state !== "running" && report.state !== "complete")) {
+      return null;
+    }
+    const currentPosition =
+      report.positions.find(
+        (candidate) => candidate.frameIndex === frameIndex,
+      ) ?? null;
+    const decisionPosition = report.positions.find(
+      (candidate) => candidate.frameIndex === Math.max(0, frameIndex - 1),
+    );
+    if (!decisionPosition) return null;
+    const analyzedMove =
+      report.moves.find((candidate) => candidate.frameIndex === frameIndex) ??
+      null;
+    return {
+      analysisId: report.analysisId,
+      analysisRevision: report.revision,
+      boardVersion: report.boardVersion,
+      currentPosition,
+      decisionPosition,
+      // Formal move verdicts always carry a same-root WDL delta. Keep this
+      // defensive gate so persisted heuristic tags can never become "Pikafish"
+      // facts even if an older report shape is restored in the future.
+      move:
+        analyzedMove?.lossExpectedPoints !== undefined ? analyzedMove : null,
+    };
+  }
+
+  async closeReplayAnalyses(): Promise<void> {
+    await this.replayAnalyses.close();
   }
 
   async replayChat(input: {
@@ -735,9 +1066,14 @@ export class CompanionService {
       input.recentDiscussion ?? [],
       frame.totalFrames,
     );
+    const analysis = this.verifiedReplayAnalysisFrame(
+      input.gameId,
+      frame.frameIndex,
+    );
     const providerInput: ReplayChatReplyInput = {
       message,
       frame,
+      ...(analysis ? { analysis } : {}),
       recentDiscussion,
       memories: this.database.listMemories({ limit: 8 }),
       relationshipSummary: this.database.getRelationshipSummary().summary,
@@ -770,6 +1106,33 @@ export class CompanionService {
       );
     }
 
+    if (analysis) {
+      const currentAnalysis = this.verifiedReplayAnalysisFrame(
+        input.gameId,
+        frame.frameIndex,
+      );
+      // Revisions increase while later frames finish. Do not reject a reply for
+      // that harmless progress; bind it to the analysis identity and the exact
+      // verified facts that were supplied for this frame instead.
+      if (
+        !currentAnalysis ||
+        currentAnalysis.analysisId !== analysis.analysisId ||
+        currentAnalysis.boardVersion !== analysis.boardVersion ||
+        (analysis.currentPosition !== null &&
+          JSON.stringify(currentAnalysis.currentPosition) !==
+            JSON.stringify(analysis.currentPosition)) ||
+        JSON.stringify(currentAnalysis.decisionPosition) !==
+          JSON.stringify(analysis.decisionPosition) ||
+        JSON.stringify(currentAnalysis.move) !== JSON.stringify(analysis.move)
+      ) {
+        throw new ServiceError(
+          409,
+          "REPLAY_ANALYSIS_CHANGED",
+          "The verified replay analysis changed while DS was replying; ask again",
+        );
+      }
+    }
+
     return {
       gameId: frame.gameId,
       frameIndex: frame.frameIndex,
@@ -780,6 +1143,167 @@ export class CompanionService {
       content: generated.content,
       expression: generated.expression,
       usedFallback: generated.usedFallback,
+    };
+  }
+
+  async *replayChatStream(input: {
+    gameId: string;
+    message: unknown;
+    frameIndex: unknown;
+    recentDiscussion?: unknown;
+    signal?: AbortSignal;
+  }): CompanionHttpStream {
+    const requestId = randomUUID();
+    if (typeof input.message !== "string") {
+      throw new ServiceError(
+        400,
+        "INVALID_REPLAY_CHAT_MESSAGE",
+        "message must be a string",
+      );
+    }
+    const message = input.message.trim();
+    if (!message || message.length > 1000) {
+      throw new ServiceError(
+        400,
+        "INVALID_REPLAY_CHAT_MESSAGE",
+        "Message must contain 1 to 1000 characters",
+      );
+    }
+    if (!Number.isInteger(input.frameIndex)) {
+      throw new ServiceError(
+        400,
+        "INVALID_REPLAY_FRAME",
+        "frameIndex must be an integer",
+      );
+    }
+    if (input.signal?.aborted) throw streamAbortError();
+
+    const frame = this.replayFrame(input.gameId, input.frameIndex as number);
+    const recentDiscussion = this.validateReplayDiscussion(
+      input.recentDiscussion ?? [],
+      frame.totalFrames,
+    );
+    const analysis = this.verifiedReplayAnalysisFrame(
+      input.gameId,
+      frame.frameIndex,
+    );
+    const providerInput: ReplayChatReplyInput = {
+      message,
+      frame,
+      ...(analysis ? { analysis } : {}),
+      recentDiscussion,
+      memories: this.database.listMemories({ limit: 8 }),
+      relationshipSummary: this.database.getRelationshipSummary().summary,
+    };
+
+    yield {
+      type: "meta",
+      data: {
+        requestId,
+        mode: "replay",
+        gameId: frame.gameId,
+        boardVersion: frame.boardVersion,
+        frameIndex: frame.frameIndex,
+        totalFrames: frame.totalFrames,
+      },
+    };
+
+    const providerStream = this.providerReplayChatStream(
+      providerInput,
+      this.database.getProviderConfig(),
+      input.signal,
+    );
+    let generated: CompanionProviderStreamResult;
+    try {
+      for (;;) {
+        if (input.signal?.aborted) throw streamAbortError();
+        const next = await providerStream.next();
+        if (next.done) {
+          generated = next.value;
+          break;
+        }
+        yield {
+          type: next.value.type,
+          data: {
+            requestId,
+            delta: next.value.delta,
+            ...(next.value.type === "content-delta" && next.value.reset
+              ? { reset: true }
+              : {}),
+          },
+        } as CompanionHttpStreamEvent;
+      }
+    } finally {
+      await closeProviderStream(providerStream);
+    }
+    if (input.signal?.aborted) throw streamAbortError();
+    if (!generated.upstreamComplete && !generated.usedFallback) {
+      throw new ServiceError(
+        502,
+        "INVALID_PROVIDER_STREAM_COMPLETION",
+        "The model service returned an incomplete replay response",
+      );
+    }
+
+    const currentFrame = this.replayFrame(input.gameId, frame.frameIndex);
+    if (
+      currentFrame.totalFrames !== frame.totalFrames ||
+      currentFrame.boardVersion !== frame.boardVersion ||
+      currentFrame.fen !== frame.fen ||
+      currentFrame.gameStatus !== frame.gameStatus ||
+      JSON.stringify(currentFrame.outcome) !== JSON.stringify(frame.outcome) ||
+      currentFrame.currentMove?.boardVersion !== frame.currentMove?.boardVersion ||
+      currentFrame.currentMove?.iccs !== frame.currentMove?.iccs ||
+      currentFrame.visibleMessages.map((entry) => entry.id).join("\u0000") !==
+        frame.visibleMessages.map((entry) => entry.id).join("\u0000")
+    ) {
+      throw new ServiceError(
+        409,
+        "REPLAY_FRAME_CHANGED",
+        "The replay frame changed while DS was replying; reload the replay",
+      );
+    }
+    if (analysis) {
+      const currentAnalysis = this.verifiedReplayAnalysisFrame(
+        input.gameId,
+        frame.frameIndex,
+      );
+      if (
+        !currentAnalysis ||
+        currentAnalysis.analysisId !== analysis.analysisId ||
+        currentAnalysis.boardVersion !== analysis.boardVersion ||
+        (analysis.currentPosition !== null &&
+          JSON.stringify(currentAnalysis.currentPosition) !==
+            JSON.stringify(analysis.currentPosition)) ||
+        JSON.stringify(currentAnalysis.decisionPosition) !==
+          JSON.stringify(analysis.decisionPosition) ||
+        JSON.stringify(currentAnalysis.move) !== JSON.stringify(analysis.move)
+      ) {
+        throw new ServiceError(
+          409,
+          "REPLAY_ANALYSIS_CHANGED",
+          "The verified replay analysis changed while DS was replying; ask again",
+        );
+      }
+    }
+
+    yield {
+      type: "done",
+      data: {
+        requestId,
+        mode: "replay",
+        gameId: frame.gameId,
+        frameIndex: frame.frameIndex,
+        totalFrames: frame.totalFrames,
+        boardVersion: frame.boardVersion,
+        fen: frame.fen,
+        turn: frame.turn,
+        content: generated.content,
+        expression: generated.expression,
+        usedFallback: generated.usedFallback,
+        reasoningTruncated: generated.reasoningTruncated,
+        upstreamComplete: generated.upstreamComplete,
+      },
     };
   }
 
@@ -1280,6 +1804,7 @@ export class CompanionService {
   }
 
   async clearAllData(): Promise<void> {
+    await this.replayAnalyses.invalidateAll();
     this.database.clearAllData();
     await this.credentialStore.clear();
     this.events.publish({
@@ -1730,6 +2255,54 @@ export class CompanionService {
       boardVersion: game?.boardVersion ?? 0,
       payload: { action, memory },
     });
+  }
+
+  private providerChatStream(
+    input: ChatReplyInput,
+    config: ProviderConfig,
+    signal?: AbortSignal,
+  ): CompanionProviderStream {
+    if (this.provider.streamChatReply) {
+      return this.provider.streamChatReply(input, config, signal);
+    }
+    const provider = this.provider;
+    return (async function* (): CompanionProviderStream {
+      const generated = await awaitWithAbort(
+        provider.generateChatReply(input, config),
+        signal,
+      );
+      if (signal?.aborted) throw streamAbortError();
+      yield { type: "content-delta", delta: generated.content };
+      return {
+        ...generated,
+        reasoningTruncated: false,
+        upstreamComplete: !generated.usedFallback,
+      };
+    })();
+  }
+
+  private providerReplayChatStream(
+    input: ReplayChatReplyInput,
+    config: ProviderConfig,
+    signal?: AbortSignal,
+  ): CompanionProviderStream {
+    if (this.provider.streamReplayChatReply) {
+      return this.provider.streamReplayChatReply(input, config, signal);
+    }
+    const provider = this.provider;
+    return (async function* (): CompanionProviderStream {
+      const generated = await awaitWithAbort(
+        provider.generateReplayChatReply(input, config),
+        signal,
+      );
+      if (signal?.aborted) throw streamAbortError();
+      yield { type: "content-delta", delta: generated.content };
+      return {
+        ...generated,
+        reasoningTruncated: false,
+        upstreamComplete: !generated.usedFallback,
+      };
+    })();
   }
 
   private async withGameLock<T>(
